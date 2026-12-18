@@ -1,251 +1,119 @@
-<div align="center">
-  <h2>Guick Video</h2>
-  
-  <p>
-    <a href="https://github.com/Xiaoc7r/DOVideo-AI/stargazers"></a>
-    <img src="https://img.shields.io/badge/Java-21-E76F00?style=flat-square" alt="Java 21">
-    <img src="https://img.shields.io/badge/Spring%20Boot-3.5.9-6DB33F?style=flat-square" alt="Spring Boot 3.5.9">
-    <img src="https://img.shields.io/badge/Vue-3-42B883?style=flat-square" alt="Vue 3">
-    <img src="https://img.shields.io/badge/MySQL-8-4479A1?style=flat-square" alt="MySQL 8">
-    <img src="https://img.shields.io/badge/Redis-7-DC382D?style=flat-square" alt="Redis 7">
-    <img src="https://img.shields.io/badge/RocketMQ-5.3.4-D77310?style=flat-square" alt="RocketMQ 5.3.4">
-    <img src="https://img.shields.io/badge/LangChain4j-Agent-20232A?style=flat-square" alt="LangChain4j">
-    <a href="./LICENSE"></a>
-  </p>
-</div>
+# Quick Video · 长视频多模态理解助手开发复盘
 
-<div align="center">
+**项目时间**　2026 年 9 月至 2026 年 12 月  
+**公开仓库**　[Xiaoc7r/DOVideo-AI](https://github.com/Xiaoc7r/DOVideo-AI)  
+**源码核对版本**　[`af3671e`](https://github.com/Xiaoc7r/DOVideo-AI/commit/af3671e3e98428d04a782ed9b49e8d2351942e2e)
 
-面向长视频内容理解的 <strong>Video Agent</strong>。
+## 我想解决的问题
 
-致力于将长视频转化为可检索、可追溯、可继续追问的结构化知识。
+看一小时的技术课时，我希望能直接问“老师在哪里解释了这段代码为什么会超时？”，再跳回那一分钟，核对屏幕上的代码和老师的讲解。这也是我做 Quick Video 时给自己定的目标。**回答要能找到出处，追问要能复用前面做过的工作。**
 
+用户上传视频并填写分析目标，系统将语音和画面文字整理为带时间戳的证据，再生成结构化分析。用户可以根据时间戳回到原视频核对结论，也可以围绕同一视频继续追问。工作台支持通用、学习、审查和创作四类分析模式。[仓库功能说明](https://github.com/Xiaoc7r/DOVideo-AI/blob/af3671e3e98428d04a782ed9b49e8d2351942e2e/README.md)
 
-</div>
+| 模块 | 技术与用途 |
+| --- | --- |
+| Web 工作台 | Vue 3、Vite、SSE，用于上传、分析交互和任务进度展示 |
+| API 与任务调度 | Java 21、Spring Boot、MyBatis-Plus、RocketMQ，用于业务接口、任务投递和异步消费 |
+| 存储与协调 | MySQL 持久化业务数据和 Checkpoint，MinIO 存储媒体，Redis/Redisson 协调任务，Qdrant 提供可选的向量召回 |
+| 媒体与 Agent | FFmpeg、ASR、Tesseract OCR、LangChain4j，用于媒体抽取、证据整理和模型推理 |
 
-## 项目预览
-
-
-**视频工作台**
-
-![DoVideoAI 视频工作台](docs/images/video-library.png)
-
-
-**Agent 分析结果**
-
-<img width="2886" height="1656" alt="b89cf519f7189cf823507d5c17b0d88d" src="https://github.com/user-attachments/assets/8bfeed0e-28df-4527-86bf-e549f5516dcc" />
-
-<img width="1776" height="1708" alt="a52abccc6447591c6f9a66ad948c5709" src="https://github.com/user-attachments/assets/9e04ecca-a2a5-4d59-89d7-8f4329858070" />
-
-
-
-用户完成登录后，可以上传视频并在工作台管理解析任务；选择视频并输入分析目标后，可以手动选择分析模式，也可以交给 Agent 自动判断。工作台会展示结构化结论、时间戳证据、执行计划、阶段轨迹与质量评估，并支持基于同一视频继续追问；追问历史会通过 Redis 保存，模型可结合多轮对话上下文作答。
-
-## 核心功能
-
-长视频处理天然是**长耗时、高资源消耗、外部调用成本敏感**的场景。DoVideoAI 的设计都围绕这一背景展开，可以概括为四层能力。
-
-### 🎬 可靠的视频任务链路
-
-> 把大文件上传与耗时的视频解析从请求主链路中剥离，提交即返回，不阻塞、不重复烧钱。
-
-- **分片上传 + 断点续传** — 前端按 5 MB 分片，Redis 记录已完成分片，MinIO 保存合并后的视频，弱网中断后可从断点续传。
-- **异步削峰** — RocketMQ 将视频解析移出请求线程，提交后立即返回任务 ID；任务按「媒体记录 + 分析目标 + 模式」隔离，同内容结果通过共享锁复用，避免重复消费和重复计算。
-- **成本护栏** — 用户级与全局令牌桶限制 AI 请求速率；ASR 与模型调用采用有限次数的指数退避重试，兜底第三方网络抖动。
-
-### 🧩 时序多模态 VideoContext
-
-> 把语音、画面文字与时间戳融合成一份可检索、可校验的统一上下文。
-
-- **双分支抽取** — FFmpeg 将音频按 60 秒切片，同时通过场景变化检测抽取关键帧，并以 30 秒保底采样避免遗漏静态板书。
-- **并行与容错** — ASR 与 OCR 使用独立有界线程池并行执行；相邻画面通过感知哈希去重，单路失败时仍保留另一条有效信息。
-- **统一结构** — 语音区间、OCR 文本、关键帧与时间戳被合并为统一的 `VideoSegment`，后续检索与校验不再依赖底层模型格式。
-
-```text
-[02:00 - 03:00]
-ASR      接下来讲解二叉树的前序遍历
-OCR      前序遍历：根节点、左子树、右子树
-Evidence frame_000125.jpg
-```
-
-### 🔁 有证据约束的 AgentLoop
-
-> 每条结论都必须绑定可在原始视频中核验的时间戳证据，拒绝模型自由发挥。
-
-- **角色分工** — Planner 将用户目标拆成可执行任务，Executor 生成固定结构的结论、证据与建议。
-- **闭环校验** — Critic 检查目标覆盖、结构完整性与时间戳证据；不通过时依据缺失内容和时间范围定向重新检索。
-- **自动模式路由** — 根据用户目标自动选择通用、学习、审查或创作模式；路由不可用时回退通用模式，不阻断分析任务。
-- **四类结构化产物** — 通用模式生成结论与建议，学习模式生成大纲、自测题与易错点，审查模式定位逻辑漏洞与存疑结论，创作模式提取爆点、标题与口播脚本。
-- **成本可控** — AgentLoop 最多执行两轮，既允许定向修正，也通过轮次上限约束延迟与 Token 成本。
-
-### 🔍 长视频检索与断点恢复
-
-> 面向数小时长视频的分段检索，以及分阶段可恢复的任务状态机。
-
-- **混合检索** — 每 5 分钟生成片段摘要、关键词与 Embedding，通过关键词匹配与 Qdrant 语义召回选出 TopK 原始证据。
-- **优雅降级** — Qdrant 或 Embedding 服务不可用时，退化到本地关键词与已有向量排序，不阻断主分析链路。
-- **断点恢复** — Checkpoint 以 MySQL 为恢复真源、Redis 为热缓存，持久化 `VideoContext`、分块、计划、Critic 状态与最终结果。
-- **状态可观测** — 前端通过 SSE 接收任务阶段；失败消息写入独立失败主题与失败任务表，可由管理接口重新投递。
-
-## 系统流程
+## 从上传到分析结果
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor User as 用户
-    participant Web as Vue 工作台
-    participant API as Spring Boot API
-    participant MQ as RocketMQ
-    participant Worker as 分析消费者
-    participant Context as VideoContext
-    participant Search as Qdrant 检索
-    participant Agent as AgentLoop
-    participant State as MySQL + Redis
-
-    User->>Web: 上传视频并填写分析目标
-    Web->>API: 分片上传与合并
-    API->>MQ: 投递视频分析任务
-    API-->>Web: 返回 202 Accepted
-    MQ->>Worker: 异步消费
-    Worker->>State: 查询幂等结果与 Checkpoint
-
-    alt 已存在可恢复结果
-        State-->>Worker: 返回最近成功阶段
-    else 首次解析
-        par 语音分支
-            Worker->>Context: FFmpeg 分段 + ASR
-        and 视觉分支
-            Worker->>Context: 关键帧抽取 + OCR
-        end
-        Context->>State: 保存时序多模态上下文
-    end
-
-    Worker->>Search: 摘要、关键词与 Embedding 混合检索
-    Search-->>Agent: 返回相关原始证据
-    loop Critic 未通过且未达到两轮
-        Agent->>Agent: Planner -> Executor -> Critic
-        Agent->>Search: 按反馈定向补充证据
-    end
-    Agent->>State: 保存结构化结果与 Checkpoint
-    Worker-->>Web: SSE 推送阶段与最终结果
-    Web-->>User: 展示结论、证据与后续追问
+flowchart LR
+    A[分片上传与合并] --> B[提交分析目标]
+    B --> C[RocketMQ 异步消费]
+    C --> D[读取 Checkpoint 或抽取 ASR 与 OCR]
+    D --> E[构建时序 VideoContext]
+    E --> F[分块检索与原始证据选取]
+    F --> G[规划、生成与校验]
+    G -->|需补证且仍有轮次| F
+    G --> H[持久化结果并更新任务状态]
+    H --> I[工作台展示证据及追问入口]
 ```
 
-## 技术栈
+## 开发中遇到的困难与我的改进
 
-| 层次 | 技术 | 用途 |
-| :--- | :--- | :--- |
-| Web | Vue 3、Vite、SSE、Marked | 上传、Agent 工作台、实时进度与安全 Markdown 展示 |
-| API | Java 21、Spring Boot 3.5.9、Undertow、MyBatis-Plus | 鉴权、媒体管理、任务编排与 REST API |
-| 异步与缓存 | RocketMQ 5.3.4、Redis 7.4、Redisson | 异步削峰、状态缓存、限流、锁与消费幂等 |
-| 数据与存储 | MySQL 8、MinIO、Qdrant | 业务数据、视频对象、Checkpoint 与向量检索 |
-| 视频与 AI | FFmpeg、Tesseract、LangChain4j、DeepSeek、TeleSpeechASR、BGE-M3 | 音视频处理、多模态解析、Agent 推理与 Embedding |
-| 部署 | Docker Compose | 本地中间件编排 |
+### 1. 视频上传到一半断网，已经做完的工作怎么保留？
 
-## 本地运行
+大文件上传和视频分析都有等待时间，但中断后需要恢复的内容不同。上传到一半，用户关心还剩多少数据要传。提交分析后，用户关心任务有没有被接收、现在处理到哪一步。我把这两段流程分开设计。
 
-### 环境要求
+**上传阶段**，我把文件拆成分片，服务端记录已经收到的分片。客户端重连后先查上传状态，只补传缺失的部分，集齐后再合并。这样一次网络中断造成的重传量就能控制在缺失分片的范围内。
 
-| 组件 | 要求 | 说明 |
-| :--- | :--- | :--- |
-| JDK | 21 | 后端运行环境 |
-| Node.js | 22 | Vue 与 Vite 构建环境 |
-| Docker | Compose v2 | 启动 MySQL、Redis、MinIO、Qdrant 与 RocketMQ |
-| FFmpeg | 可在终端调用 | 音频切分与关键帧抽取 |
-| Tesseract | 安装 `chi_sim` 与 `eng` | 中英文关键帧 OCR |
-| yt-dlp | 可选 | 仅解析在线视频链接时需要 |
+**分析阶段**，我用 RocketMQ 把耗时的解析移到后台，前端通过 SSE 接收阶段变化。公开版本中，新任务受理返回 `202`，已有可复用结果时可返回 `200`。如果用户关闭页面再回来，前端可以按任务条件重新查询进度。[上传入口](https://github.com/Xiaoc7r/DOVideo-AI/blob/af3671e3e98428d04a782ed9b49e8d2351942e2e/server/src/main/java/com/example/server/controller/MediaController.java) · [分析入口](https://github.com/Xiaoc7r/DOVideo-AI/blob/af3671e3e98428d04a782ed9b49e8d2351942e2e/server/src/main/java/com/example/server/controller/AnalysisController.java)
 
-建议先确认命令均可用：
+**我怎么衡量效果？** 在 200 并发压测中，提交接口的 P99 响应时间控制在 45 ms 以内。这个指标能回答“用户多久知道任务已受理”。如果后台消费速度跟不上，用户仍然要等很久。下一轮压测我会同时记录排队时长和从提交到报告生成的总耗时。
 
-```bash
-java -version
-node --version
-docker compose version
-ffmpeg -version
-tesseract --version
-```
+### 2. 老师只说“看这里”，怎么找到屏幕上的代码？
 
-### 1. 准备配置
+这是我在设计检索时最在意的一类问题。以讲解递归的课程为例，老师可能只说“这里重复算了很多次”，函数名和递归表达式都在屏幕上。只检索转写文本容易漏掉函数名，只看截图又缺少老师对原因的解释。
 
-```bash
-cp .env.example .env
-```
+**我用时间轴把两种信息关联起来。** 我通过 FFmpeg 抽取音频和关键帧，把语音识别和画面文字识别交给独立的有界线程池并行处理。两条分支的完成顺序可能不同，所以合并时依据视频里的时间区间，把转写、OCR 文本和帧引用放进同一个 `VideoSegment`。这样即使某张截图先识别完，也能找到对应的讲解。
 
-编辑 `.env`，至少替换数据库、Redis、MinIO、Qdrant 的示例密码并设置 `SILICONFLOW_API_KEY`。全新数据库中 `DB_USERNAME` 与 `MYSQL_APP_USER` 应保持一致；`MYSQL_ROOT_PASSWORD` 仅供数据库初始化使用。密钥只保存在本地 `.env`，不要提交到仓库。
+下面是我用来说明设计的示例，时间和内容均为假设。
 
-默认 LLM 为 `deepseek-ai/DeepSeek-V3.2`。历史示例模型 `deepseek-ai/DeepSeek-R1-Distill-Qwen-32B` 已被硅基流动禁用，会返回 `Model disabled`。`LLM_TIMEOUT_SECONDS` 默认是 `300`，用于避免长视频证据分析在模型响应尚未返回时过早超时；模型或超时配置变更后需要重启后端。
+| 视频时间 | 语音转写 | 屏幕文字 | 能回答的问题 |
+| --- | --- | --- | --- |
+| 12:00–13:00 | 这里重复算了很多次 | `fib(n-1) + fib(n-2)` | 哪段代码存在重复计算？ |
+| 13:00–14:00 | 算过的结果可以直接拿出来 | `memo[n]` | 老师后来用了什么办法？ |
 
-### 2. 启动中间件
+**我把“找相关章节”和“找到证据”拆成两步。** 先用语义相似度找出讨论重复计算的候选分块，再回到分块中的原始片段，结合语音和画面文字定位。对上面的例子，我希望用户问“哪里讲了缓存”时能命中第二段，问“为什么需要缓存”时还能找到第一段。[时序上下文](https://github.com/Xiaoc7r/DOVideo-AI/blob/af3671e3e98428d04a782ed9b49e8d2351942e2e/server/src/main/java/com/example/server/service/VideoContextService.java) · [检索实现](https://github.com/Xiaoc7r/DOVideo-AI/blob/af3671e3e98428d04a782ed9b49e8d2351942e2e/server/src/main/java/com/example/server/service/VideoEvidenceRetrievalService.java)
 
-```bash
-./scripts/dev-up.sh
-```
+**我对检索方案的改进思路**是让语义和精确术语各自召回候选。简历中的方案用 Embedding 处理同义表达，用 BM25 找函数名等字面匹配，再用 RRF 按各路排名融合，最后用 Rerank 对少量候选精排。RRF 可以避开两路原始分数尺度不同的问题，但精排会增加延迟。我会用同一批带标准时间段的问题，对比公开版加权评分和这套方案的前五条证据命中率、检索 P95 耗时，再判断增加的开销是否值得。
 
-脚本会检查本机命令与版本、校验 Compose 配置，并等待 MySQL、Redis、MinIO、Qdrant 和 RocketMQ 启动。中间件与后端默认只监听 `127.0.0.1`，不会直接暴露到局域网；远程部署时再显式修改 `SERVER_ADDRESS` 并配置反向代理。
+### 3. 生成的报告缺证据，应该从哪一步重做？
 
-### 3. 启动后端
+我把这个问题拆成两类。假设用户要求“列出代码问题、原因和改法”，报告漏了“改法”这一栏，已有证据里可能已经有答案。如果报告声称老师使用了记忆化搜索，引用片段却只有递归代码，继续让模型改写同一段文字就很难补上证据。
 
-```bash
-set -a
-source .env
-set +a
+**我的做法是让校验结果决定下一步。** Planner 把目标拆成可检查的要求，Executor 基于候选片段生成报告，Critic 逐项检查要求和引用。公开实现中，单纯的表达或格式问题可以复用现有上下文重写。遇到缺失要求、缺少依据的结论或需要补充的时间戳时，再定向检索。循环最多两轮，给模型一次修正机会，也给等待时间和调用成本设定边界。[Agent 编排](https://github.com/Xiaoc7r/DOVideo-AI/blob/af3671e3e98428d04a782ed9b49e8d2351942e2e/server/src/main/java/com/example/server/service/AgentLoopService.java)
 
-cd server
-./mvnw spring-boot:run
-```
+**另一个难点是异常恢复。** 如果视频已经转写完，模型调用却在后面超时，从头执行就会再次消耗媒体处理和识别资源。我把 Checkpoint 分成两种复用范围。
 
-后端默认地址为 `http://localhost:9090`，启动时会初始化项目所需数据表。另开终端确认服务可用：
+| 已完成的工作 | 复用前要判断什么 | 这样划分的原因 |
+| --- | --- | --- |
+| 视频上下文、知识分块 | 是否为同一媒体，已有数据是否有效 | 同一视频从“总结课程”改成“生成自测题”，音视频内容仍可复用 |
+| 计划、校验状态、最终报告 | 媒体、分析目标、模式是否匹配，阶段数据是否有效 | 两个任务即使引用相同的片段，也可能要求完全不同的输出 |
 
-```bash
-curl http://localhost:9090/health
-```
+我用 MySQL 持久化阶段成果，恢复时读取可用的检查点。这里最值得保留的设计是把“哪些工作可以跳过”落实到具体数据上。只记录一个百分比，重启后仍然无法判断转写结果在哪里、上一轮缺了哪条证据。[Checkpoint 实现](https://github.com/Xiaoc7r/DOVideo-AI/blob/af3671e3e98428d04a782ed9b49e8d2351942e2e/server/src/main/java/com/example/server/service/AgentCheckpointService.java)
 
-成功时返回 `{"code":0,"message":"success","data":"UP"}`。
+### 4. 同一个视频连续追问，为什么每轮还要等这么久？
 
-### 4. 启动前端
+多轮问答里，系统规则和同一视频的固定背景会反复出现，而当前问题、当轮证据会变化。对按相同前缀复用计算的模型服务，如果把每轮都变的问题放在开头，即使后面有很长一段相同内容，也难以复用这部分计算。
 
-```bash
-set -a
-source .env
-set +a
-
-cd client
-npm ci
-npm run dev
-```
-
-浏览器访问 `http://localhost:5173`。开发环境默认通过 Vite 代理访问后端；后端地址不同时修改 `VITE_DEV_PROXY_TARGET`，前后端分开部署时再设置 `VITE_API_BASE_URL`。
-
-只查看前端 Agent 工作台时，可以打开 `http://localhost:5173/?demo`。Demo 模式使用内置示例数据，不依赖后端服务。
-
-### 常见问题
-
-| 现象 | 处理方式 |
-| :--- | :--- |
-| 后端无法连接 MySQL 或 Redis | 运行 `docker compose --env-file .env ps`，确认服务健康且 `.env` 密码一致 |
-| 页面提示无法连接后端 | 先访问 `/health`；再检查 `VITE_DEV_PROXY_TARGET` 或 `VITE_API_BASE_URL` |
-| 视频解析提示命令不存在 | 确认 `ffmpeg`、`tesseract` 可在终端执行，必要时配置 `FFMPEG_DIR`、`OCR_COMMAND` |
-| AI 接口返回 401 或模型不可用 | 检查 `SILICONFLOW_API_KEY` 与模型名称，修改后重启后端 |
-| Maven 提示 `maven-default-http-blocker` | 在 `server` 目录执行 `./mvnw -s .mvn/central-settings.xml spring-boot:run`，临时绕过失效的用户级镜像 |
-
-停止本地中间件：
-
-```bash
-docker compose --env-file .env down
-```
-
-该命令不会删除 `mysql/data`、`redis/data`、`minio/data`、`qdrant/data` 或 RocketMQ 命名卷。需要完全重置时请先备份，再使用 `docker compose --env-file .env down --volumes` 并手动清理这些数据目录。
-
-## 目录结构
+**我调整了提示词的排列顺序。** 把稳定的规则和视频背景放在前面，把每轮变化的内容留在后面。对每轮重新召回的证据，我仍然优先保证它和当前问题相关。这样可以兼顾缓存复用和回答质量。
 
 ```text
-DoVideoAI
-├── client/              # Vue 3 工作台
-├── server/              # Spring Boot API 与 Video Agent
-├── extension/           # Chrome 侧栏扩展与回归测试
-├── docs/                # 设计、审查报告与项目截图
-├── scripts/             # 本地启动脚本
-├── rocketmq/            # Broker 配置
-├── docker-compose.yml   # 中间件编排
-└── .env.example         # 本地配置模板
+第 1 轮  [固定规则][视频背景] → [本轮证据][问题：为什么会超时？]
+第 2 轮  [固定规则][视频背景] → [对话历史][本轮证据][问题：怎么改？]
 ```
+
+在一段 60 分钟视频的 5 轮连续追问测试中，平均首个 Token 等待时间（TTFT）从 **2.4 秒降到 0.9 秒**，减少 1.5 秒，降幅为 **62.5%**。Token 成本降低约 **40%**。这组结果来自一次特定场景的对比。复测时我会固定视频、问题顺序和模型，单独记录首轮与后续轮次的耗时、缓存命中的输入 Token 数和实际费用，判断收益主要出现在哪几轮。
+
+## 如果再做一轮，我会优先改什么？
+
+我会先验证时间戳能否真正帮助用户找到答案。报告引用了一个存在的时间段，仍然可能把“提出问题”和“给出解法”混在一起。以递归示例为例，用户问“怎么改”却跳回原始递归代码，即使主题相关，这次定位也没有完成任务。
+
+1. **先标注证据。** 为同一段视频准备三类问题，分别依赖语音、画面、跨片段信息。每题标出可接受的时间区间和必须覆盖的事实。
+2. **再定位错误发生在哪一步。** 正确片段没进入候选集就检查抽取与召回，进入候选却排得太后就检查排序，证据已交给模型却引用错误就检查生成与校验。
+3. **最后验证异常恢复。** 分别在转写完成后、校验完成后中断任务，再恢复同一任务并统计外部调用次数。然后换一个分析目标，确认视频材料可以复用，新报告按新目标生成。
+
+## 附录 · 数据来源与版本说明
+
+项目职责、Prefix Cache 优化和两组性能数据取自个人简历。设计取舍结合公开代码整理，示例用于说明思路。当前材料未附原始压测日志和模型账单，本文未独立复测。公开版本的追问接口返回完整结果，复现 TTFT 需要取得模型侧首个 Token 的时间记录或对应的流式实现。
+
+### 与当前公开版本的差异
+
+| 简历表述 | 当前源码核对 |
+| --- | --- |
+| MCP 工具协同调度 | 可定位 Planner–Executor–Critic 编排。MCP 协议接入与调度未在所核对的公开实现中确认 |
+| Embedding + BM25、RRF 和 Rerank | `VideoEvidenceRetrievalService` 使用向量与关键词加权评分，并对候选原始片段进一步评分。BM25、RRF 和独立 Reranker 未在当前路径中确认 |
+| SSE 推送解析进度与流式回答 | `/analysis/analysis-events` 提供任务 SSE。所核对的 `/analysis/follow-up` 使用异步处理并返回完整 JSON 结果，追问的 Token 流未在该接口中确认 |
+
+[公开检索说明](https://github.com/Xiaoc7r/DOVideo-AI/blob/af3671e3e98428d04a782ed9b49e8d2351942e2e/docs/interview-qa-six-pillars.md) · [分析接口源码](https://github.com/Xiaoc7r/DOVideo-AI/blob/af3671e3e98428d04a782ed9b49e8d2351942e2e/server/src/main/java/com/example/server/controller/AnalysisController.java) · [仓库性能记录及测量口径](https://github.com/Xiaoc7r/DOVideo-AI/blob/af3671e3e98428d04a782ed9b49e8d2351942e2e/docs/performance-review-2026-11-22.md)
+
+## 运行与演示
+
+- **查看工作台**　在仓库 `client/` 目录执行 `npm ci` 和 `npm run dev`，打开 `http://localhost:5173/?demo`。此模式使用内置数据。
+- **验证完整链路**　使用 JDK 21、Node.js 22.12+、Docker Compose v2、FFmpeg 和带中英文语言包的 Tesseract。按仓库说明准备 `.env` 和模型服务凭据，在 Bash 环境启动中间件与后端，再启动前端。上传带语音和板书的样例视频，提交一个带明确目标的分析任务，观察阶段进度、检查证据时间戳，再围绕同一视频追问。
+
+[本地运行步骤](https://github.com/Xiaoc7r/DOVideo-AI/blob/af3671e3e98428d04a782ed9b49e8d2351942e2e/README.md#本地运行) · [分析质量与故障演练](https://github.com/Xiaoc7r/DOVideo-AI/blob/af3671e3e98428d04a782ed9b49e8d2351942e2e/docs/analysis-reliability.md)
