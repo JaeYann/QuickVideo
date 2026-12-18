@@ -1,5 +1,48 @@
-# Quick Video · 长视频多模态理解助手开发复盘
 
+<h1 align="center">QuickVideo</h1>
+
+<p align="center">
+  <strong>面向长视频内容理解的 Video Agent</strong><br>
+  上传视频，提出分析目标，获得带时间戳证据的结构化结论，并围绕同一视频继续追问。
+</p>
+
+<p align="center">
+  <a href="https://github.com/Xiaoc7r/DOVideo-AI/stargazers"><img src="https://img.shields.io/github/stars/Xiaoc7r/DOVideo-AI?style=flat-square" alt="GitHub Stars"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-22c55e?style=flat-square" alt="MIT License"></a>
+  <img src="https://img.shields.io/badge/Java-21-E76F00?style=flat-square" alt="Java 21">
+  <img src="https://img.shields.io/badge/Spring%20Boot-3.5.9-6DB33F?style=flat-square" alt="Spring Boot 3.5.9">
+  <img src="https://img.shields.io/badge/Vue-3-42B883?style=flat-square" alt="Vue 3">
+  <img src="https://img.shields.io/badge/LangChain4j-Agent-20232A?style=flat-square" alt="LangChain4j">
+</p>
+
+
+---
+
+## 项目预览
+
+<p align="center">
+  <img src="https://github.com/user-attachments/assets/8bfeed0e-28df-4527-86bf-e549f5516dcc" width="100%" alt="DOVideo-AI 工作台中的 Agent 分析结果">
+</p>
+
+视频工作台集中管理解析任务。选中视频后可手动选择分析模式，也可交给 Agent 自动判断。分析结果会展示结构化结论、时间戳证据、执行计划、阶段轨迹和质量评估，并支持结合历史上下文继续追问。
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/images/video-library.png"><img src="docs/images/video-library.png" width="100%" alt="DOVideo-AI 视频工作台"></a><br>
+      <b>视频工作台</b><br>
+      <sub>上传视频、管理解析任务</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/images/agent-compose.png"><img src="docs/images/agent-compose.png" width="100%" alt="DOVideo-AI Agent 目标输入"></a><br>
+      <b>Agent 目标输入</b><br>
+      <sub>选择分析模式，输入任务目标</sub>
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary>更多界面截图</summary>
 **项目时间**　2026 年 9 月至 2026 年 12 月  
 
 ## 我的核心贡献
