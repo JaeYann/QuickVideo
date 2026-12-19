@@ -43,9 +43,6 @@
 
 
   
-# Quick Video（DOVideo-AI）— 长视频多模态理解助手
-
-一款面向长视频内容理解与分析的 **Video Agent** 平台。上传长视频并提出分析目标后，系统异步提取语音与画面文字并按时间轴融合，通过受控的 **Planner → Executor → Critic** 闭环生成带时间戳证据的结构化结论（支持通用、学习、审查、创作四种模式），并支持围绕同一视频继续追问与溯源核对。
 
 > 配套计费底座：[Quick Token — 计费与账单管理系统](https://github.com/JaeYann/QuickToken)（可将模型调用的 Token 计费、额度扣减与限流解耦为独立服务）。  
 > `<!-- 说明：若本仓库基于 Xiaoc7r/DOVideo-AI（MIT License）二次开发/改造。 -->`
