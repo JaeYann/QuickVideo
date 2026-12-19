@@ -43,209 +43,129 @@
 
 
   
-**项目时间**　2026 年 9 月至 2026 年 12 月  
+Quick Video（DOVideo-AI）— 长视频多模态理解助手
 
-## 我的核心贡献
+一款面向长视频内容理解与分析的 Video Agent 平台。上传长视频并提出分析目标后，系统异步提取语音与画面文字并按时间轴融合，通过受控的 Planner → Executor → Critic 闭环生成带时间戳证据的结构化结论（支持通用、学习、审查、创作四种模式），并支持围绕同一视频继续追问与溯源核对。
 
-我在 Quick Video 中重点解决了两个问题。**长视频分析做到一半失败，怎样保住已经完成的工作？用户连续追问时，怎样更快地给出能回到原视频核对的答案？**
+配套计费底座：Quick Token — 计费与账单管理系统（可将模型调用的 Token 计费、额度扣减与限流解耦为独立服务）。
+<!-- 说明：若本仓库基于 Xiaoc7r/DOVideo-AI（MIT License）二次开发/改造，请保留原 LICENSE 并在此注明来源与你的具体改动范围。 -->
 
-| 项目亮点 | 我做的改进 | 带来的效果 |
-| --- | --- | --- |
-| **可恢复的 Agent 工作流** | 我编排 Planner、Executor、Critic 三个角色，通过 MCP 协调工具调用，并按阶段保存 Checkpoint | 缺证据时定向补检，执行异常时从可用检查点恢复，减少重复转写和推理 |
-| **多轮追问提速与降本** | 我把稳定的视频背景和系统规则前置，让连续请求尽可能命中 Prefix Cache | 60 分钟视频连续追问 5 轮，平均 TTFT **从 2.4 s 降至 0.9 s**，降幅 **62.5%**，Token 成本**降低约 40%** |
-| **可追溯的多模态 RAG** | 我用自定义线程池并行执行 ASR 和 OCR，按时间轴对齐，再用 Embedding 与 BM25 双路召回、RRF 融合和 Rerank 精排 | 用户可以从回答跳回相关片段，同时核对讲解和屏幕文字 |
-| **大文件上传与异步解析** | 我实现分片上传和断点续传，用 RocketMQ 调度解析任务，通过 SSE 推送进度和流式回答 | **200 并发下，任务提交接口 P99 在 45 ms 以内**，用户能在后台解析期间查看进度 |
+核心技术栈
+层次	技术与版本	用途
+前端工作台	Vue 3、Vite、SSE、Marked	分片上传、任务管理、实时阶段推送、安全 Markdown 渲染
+后端 API	Java 21、Spring Boot 3.5.9、Undertow、MyBatis-Plus 3.5.9、Flyway	鉴权、媒体管理、任务调度与数据库迁移
+异步与协调	RocketMQ 5.3.4（starter 2.3.0）、Redis 7.4、Redisson 3.52.0	异步削峰、分布式锁、限流、Checkpoint 缓存与消费幂等
+存储与检索	MySQL 8、MinIO 8.6.0、Qdrant	业务与 Checkpoint 持久化、视频/证据帧对象存储、向量召回
+媒体与 AI	FFmpeg / FFprobe、Tesseract（chi_sim + eng）、LangChain4j 1.16.3	音轨切片、场景抽帧、OCR、Agent 推理与 Embedding
+工程治理	Spotless（Google Java Format）、Prettier、ArchUnit 1.5.1	代码格式、4 条分层架构规则与回归测试
+系统主流程
+核心设计与我的思考
 
-> 项目贡献与测试数据来自我的简历。下文的 Java 片段为讲解设计思路而编写，省略了框架配置和部分接口实现。
+相比罗列功能，这一节记录源码里几个关键的工程取舍——为什么这么做、挡住了哪些并发或失败场景、以及还有哪些边界没有彻底解决。
 
-## 我想解决的问题
+1. 受控 Planner → Executor → Critic 闭环与细粒度 Checkpoint
 
-看一小时的技术课时，我希望能直接问“老师在哪里解释了这段代码为什么会超时？”，再跳回那一分钟，核对屏幕上的代码和老师的讲解。这也是我做 Quick Video 时给自己定的目标。**回答要能找到出处，追问要能复用前面做过的工作。**
+对应实现：AgentLoopService.java、AgentCheckpointService.java、ModeRouter.java
 
-用户上传视频并填写分析目标，系统将语音和画面文字整理为带时间戳的证据，再生成结构化分析。用户可以根据时间戳回到原视频核对结论，也可以围绕同一视频继续追问。工作台支持通用、学习、审查和创作四类分析模式。
+为什么必须给 Agent 加“硬预算”？ 无边界的 Agent 循环在长视频场景下很容易因为模型反复挑刺而烧干 Token 和时间。因此 AgentLoopService 同时约束了四个维度的终止预算：max-rounds=2、max-duration-ms=120000、max-estimated-tokens=50000、max-estimated-cost（可选），并在每步前后检查剩余 deadline。
+为什么把 Checkpoint 细拆到 Planner / Executor 草稿 / Critic 状态？
+Executor 草稿先落盘再调 Critic：如果 MQ 在 Critic 阶段超时重试，重启后可直接命中 criticCheckpointResumes，从校验继续，避免重新生成整份结构化产物。
+防脏复用（coverage.version()）：如果视频之前是降级上下文（例如 OCR 分支失败），重新补跑出完整上下文后，coverage.version() 会变化，旧版 Critic 状态会被主动丢弃，防止把残缺证据的结论当成终态复用。
+终态有效性兜底：命中终态 Checkpoint 时仍会检查 Plan 结构、模式必填 Section 与证据边界，不合规时自动修复而非直接返回坏结果。
+为什么 Critic 校验要回到 source（原始片段）？ 检索阶段返回的 relevantContext 经过了裁剪，可能截断限定从句，导致 Critic 误判引用或漏检幻觉。所以在 enforceEvidenceBounds 里会拿回未裁剪的原始 VideoSegment 校验引用文本与时间戳，并拦截“Critic 声称 passed=true 但其实填了 missingRequirements / unsupportedClaims”的自相矛盾输出。
+取舍：两轮上限保证成本可控，但也意味着极复杂的长视频问题在第二轮仍未通过时，只能带着 warning 返回结果（标记 ANALYSIS_COMPLETED_WITH_WARNINGS）交由用户核对。
+2. 并行多模态 VideoContext、资源预算与并发清理
 
-| 模块 | 技术与用途 |
-| --- | --- |
-| Web 工作台 | Vue 3、Vite、SSE，用于上传、分析交互和任务进度展示 |
-| API 与任务调度 | Java 21、Spring Boot、MyBatis-Plus、RocketMQ，用于业务接口、任务投递和异步消费 |
-| 存储与协调 | MySQL 持久化业务数据和 Checkpoint，MinIO 存储媒体，Redis/Redisson 协调任务，Qdrant 提供可选的向量召回 |
-| 媒体与 Agent | FFmpeg、ASR、Tesseract OCR、LangChain4j，用于媒体抽取、证据整理和模型推理 |
+对应实现：VideoContextService.java、ThreadPoolConfig.java、MediaProcessRunner.java、MediaWorkspaceBudget.java
 
-## 从上传到分析结果
+为什么抽帧要“场景变化 + 30s 保底 + dHash 去重 + 动态帧预算”？
+只按固定间隔抽帧会漏掉快速切换的 PPT/代码板书；只靠场景变化（gt(scene,0.35)）又会在讲师长时间停留在同一页静态板书时什么都不抽，所以加了 30s 保底采样。
+高剪辑视频不能无限抽帧挤爆磁盘和 OCR 时间，因此通过 MediaWorkspaceBudget 按视频时长 + 临时目录可用空间动态分配 frameLimit，并把最小抽帧间隔均匀摊开到整条视频。
+在 FFmpeg 命令中使用 -fps_mode vfr 而不是已弃用的 -vsync（后者在 FFmpeg 8+ 中已移除会导致直接报错）。
+OCR 前计算 9×8 灰度差分哈希（differenceHash），与上一张成功识别出非空文本的画面汉明距离 ≤ 5 时跳过，减少重复识别开销。
+并发与取消时最容易踩的两个坑：
+队列中被取消的 Future 不会执行 callable 的 finally：直接用 CountDownLatch.await() 会死等。因此封装了 BranchTask（继承 FutureTask），用 AtomicBoolean claimed 保证 run() 与 cancel() 恰好有一次触发 finished.countDown()。
+超时取消时子线程可能还在读临时文件：如果主线程立刻删除 workDir 会引发 IO 冲突。当前策略是取消后先等待最多 10 秒；若分支仍未退出，则启动虚拟线程异步等待 branchesFinished.await()，完成后再清理临时目录、已上传的证据帧并归还 MediaWorkspaceBudget 租约。
+隔离线程池与单实例容量控制： ThreadPoolConfig 为导入、AI 任务、ASR、OCR、模型调用划分了 5 个独立的有界线程池（allowCoreThreadTimeOut=true + AbortPolicy + RunContext.wrap(TraceScope.wrap(task)) 传递链路与运行上下文）。原生媒体工具统一收口到 MediaProcessRunner，默认最多并发 2 个进程、单进程线程预算为 1，宁可排队（超 30 秒返回 503 繁忙）也不让并发把单机打死。
+单路失败容错与增量复用： 语音与画面通过 Coverage 分别标记 COMPLETE / PARTIAL / RETRYABLE / NO_STREAM / REJECTED。只有单路失败时仍带着另一半信息继续分析；下次重试时若 asr 或 ocr 分支已完整，直接复用既有结果，只补跑缺失分支。
+3. 多模态混合检索：Embedding + BM25 双路召回、RRF 融合与 Rerank 精排
 
-1. **上传视频。** 客户端分片上传，服务端收齐后合并。连接中断时，客户端只补传缺失的分片。
-2. **提交分析目标。** 用户填写目标后，系统通过 RocketMQ 将任务交给后台处理，工作台通过 SSE 展示进度。
-3. **提取视频内容。** 后台先检查能否复用已保存的解析结果。需要重新解析时，系统并行识别语音和画面文字，再按时间轴对齐。
-4. **检索并校验证据。** Agent 根据分析目标检索相关片段，生成报告并核对引用。证据不足时，在剩余轮次内定向补查。
-5. **查看结果与追问。** 系统保存报告并更新任务状态。用户可以点击时间戳回看原片，或继续围绕同一视频提问。
+对应实现：HybridRetrievalRanker.java、EvidenceReranker.java、VideoEvidenceRetrievalService.java、VideoChunkingService.java、QdrantVectorStore.java
 
-## 开发中遇到的困难与我的改进
+为什么要多路召回 + RRF + Rerank，而不是只靠单一向量检索？
+Embedding 语义召回（优先 Qdrant，不可用时回退内存余弦）：解决同义改写和口语提问，但对代码变量名、函数名、报错码容易失准。
+Okapi BM25 词法召回（k1=1.5、b=0.75，中英文混合分词：英文/数字保留标识符，中文 2-gram）：分别针对综合文本（摘要/关键词/ASR/OCR）和视觉 OCR（PPT/板书）建排名，且严格过滤零分文档避免无关切片污染融合结果。
+RRF（倒数排名融合，k=60）：score(d) = Σ 1 / (60 + rank)，每路去重后按名次融合，避免向量相似度与 BM25 分数量纲不一致导致需要人工调权。
+Rerank 精排（EvidenceReranker）：对 RRF 融合后的候选（Top 6）做二次精排取 Top 3。支持配置 ai.rerank.enabled=true 调用远程兼容 /v1/rerank（如 BAAI/bge-reranker-v2-m3）；未启用或远程异常时自动降级到本地跨通道精排（结合粗排分、查询词覆盖率与连续短语命中加分）。
+两级检索与降级容错： 先按 5 分钟窗口生成 VideoChunk，再定位原始 60s VideoSegment（展示时标记 ASR / OCR / ASR+OCR）。Qdrant、Embedding、意图规划或远程 Rerank 任一环故障时，均自动降级，不拖垮主分析链路。
+性能治理中的一个真实改进： VideoChunkingService 最初对每个 5 分钟窗口重新遍历全部片段，空白时间跨度也会空转。改为排序后单游标扫描后，分区扫描复杂度从 O(窗口数 × 片段数) 降为 O(片段数)（整体排序 O(n log n)）。
+4. 静态上下文前置策略（Prefix Cache 优化）与 MCP 工具协同调度
 
-### 1. Agent 编排与 Checkpoint · 缺少证据和执行失败分别怎么处理？
+对应实现：PrefixCachePromptBuilder.java、McpToolRegistry.java、VideoMcpToolServer.java、AiService.java、DeepSeekUtils.java
 
-我把这个问题拆成两类。假设用户要求“列出代码问题、原因和改法”，报告漏了“改法”这一栏，已有证据里可能已经有答案。如果报告声称老师使用了记忆化搜索，引用片段却只有递归代码，继续让模型改写同一段文字就很难补上证据。
+静态上下文前置（PrefixCachePromptBuilder）： 多轮追问时，把跨轮保持不变的静态内容（System 规则 + 原始分析目标 + 视频基础分析摘要）严格前置并规范化换行，保证字节级稳定；把每轮都会变的动态内容（历史对话 + 本轮工具检索证据 + 当前追问）放在后缀，防止动态 RAG 召回片段插在前面击穿模型侧 Prefix Cache。每次构建计算前缀 SHA-256 指纹并上报 prefixCacheLocalReuseHits / prefixCacheLocalReuseMisses（注：此指标统计客户端前缀字节级复用情况，实际缓存计费命中以模型服务商返回的 cached tokens 为准）。
+MCP 工具协同调度（McpToolRegistry + VideoMcpToolServer）： 将现有视频分析能力以标准 MCP tools/list / tools/call 协议封装为三个受控工具并自动导出为 LangChain4j ToolSpecification：
+search_video_evidence：调用多模态混合检索（Embedding + BM25 + RRF + Rerank）；
+get_video_segment：按毫秒区间读取原始 ASR、OCR 与证据帧路径；
+verify_evidence_quote：调用 EvidenceVerificationService 核验引文与时间戳是否真实存在于原始视频上下文。 注册表负责工具白名单与 JSON Schema 必填参数校验，防止模型幻觉调用未授权工具；DeepSeekUtils.chatWithTools 通过工具名路由至 McpToolRegistry，受总轮次和调用次数上限约束。
+5. 分片上传读写锁、双层限流与 RocketMQ 幂等消费
 
-**我的做法是让校验结果决定下一步。** Planner 把目标拆成可检查的要求，Executor 基于候选片段生成报告，Critic 逐项检查要求和引用。单纯的表达或格式问题可以复用现有上下文重写。遇到缺失要求、缺少依据的结论或需要补充的时间戳时，再定向检索。循环最多两轮，给模型一次修正机会，也给等待时间和调用成本设定边界。
+对应实现：ChunkUploadService.java、AnalysisDispatchService.java、VideoAnalysisConsumer.java
 
-**我为什么把工具调度和进度保存分开？** 在我的设计里，MCP 负责让执行阶段按需调用工具，Checkpoint 负责记录哪些步骤已经完成。以补查某个时间段为例，执行阶段需要拿到对应片段，恢复阶段则需要知道这次检索服务于哪个目标、上轮校验还缺什么。只有工具调用记录，很难判断任务应该从哪里继续。
+分片上传为什么用 Redisson 读写锁？ 前端按 5MB 分片（上限 410 片 / 2GB）。并发上传多个分片之间互不冲突，因此 uploadChunk 拿读锁并发执行；complete 合并文件时拿写锁与上传互斥，并校验每个分片的 SHA-256 以及最终合并文件的总大小与指纹。此外在锁前后二次检查 completedUpload，防止合并完成后因响应丢失而重传的“晚到分片”重新创建临时对象。
+Redis Lua 双计数器原子限流（Hash Tag）： 提交分析与追问共用同一套配额（单用户 5 次/分、全局 30 次/分）。Key 使用 limit:{ai}:user:{userId} 和 limit:{ai}:global，通过共同的 Hash Tag {ai} 保证集群模式下落在同一分片；Lua 脚本先同时检查两个计数器，再一起递增，避免用户已超限却误扣全局配额（或反之）。限流器本身异常时返回 503（Fail-Closed），守住外部模型费用护栏。
+RocketMQ 消费幂等与重试上限对齐：
+任务键统一包含 媒体 ID + 目标摘要 + 分析模式，避免同一视频的不同分析模式互相串键。
+若不同用户/记录上传了相同内容哈希的视频，通过 contentLock 协调共享锁复用已完成结果，避免重复转写和推理。
+@RocketMQMessageListener(maxReconsumeTimes = 2) 与应用侧 MAX_DELIVERY_ATTEMPTS = 3 显式对齐（2 次重投 = 最多 3 次投递），防止异常发生在 Redis 计数前导致退回 RocketMQ 默认 16 次重投空转。
+已有实测与验证记录
 
-**另一个难点是异常恢复。** 如果视频已经转写完，模型调用却在后面超时，从头执行就会再次消耗媒体处理和识别资源。我把 Checkpoint 分成两种复用范围。
+以下结果直接来自仓库 docs/performance-review-2026-11-22.md 中的真实记录：
 
-| 已完成的工作 | 复用前要判断什么 | 这样划分的原因 |
-| --- | --- | --- |
-| 视频上下文、知识分块 | 是否为同一媒体，已有数据是否有效 | 同一视频从“总结课程”改成“生成自测题”，音视频内容仍可复用 |
-| 计划、校验状态、最终报告 | 媒体、分析目标、模式是否匹配，阶段数据是否有效 | 两个任务即使引用相同的片段，也可能要求完全不同的输出 |
+验证项	结果与说明
+分块局部微基准（合成 60 小时时间轴）	3,600 个乱序 1 分钟片段、720 个窗口，预热 4 轮、交替执行 9 轮取中位：24.419ms → 11.916ms（减少约 51.2%，不含模型/网络/DB 耗时）
+并发分块共享锁回归	双线程并发请求同媒体分块，验证摘要构建、持久化与索引各只执行 1 次
+前端列表渲染隔离（MediaCard.vue）	挂载 1,000 张卡片，10 次无关父组件更新后总渲染次数保持 1,000
+自动化测试与架构检查	本地 129 项通过：后端 48（含 4 条 ArchUnit 架构规则）、网页 27、扩展 54
+单机资源预算	默认单实例 ANALYSIS_WORKER_CONCURRENCY=2、MEDIA_MAX_PROCESSES=2、MEDIA_PROCESS_THREADS=1
 
-我用 MySQL 持久化阶段成果，恢复时读取可用的检查点。这里最值得保留的设计是把“哪些工作可以跳过”落实到具体数据上。只记录一个百分比，重启后仍然无法判断转写结果在哪里、上一轮缺了哪条证据。
 
-#### 实现示例 · 从最近一次校验结果继续
 
-我把每一轮的报告、校验反馈和轮次一起保存。这样即使服务在校验后重启，下一次执行仍然知道应该补查什么，也不会重新获得两轮调用预算。
+目录结构
+text
+DOVideo-AI
+├── client/          # Vue 3 工作台（支持 ?demo 免后端预览）
+├── server/          # Spring Boot 3.5.9 API 与 Video Agent
+├── extension/       # Chrome 侧栏扩展与回归测试
+├── docs/            # 设计文档、性能与可靠性审查记录、截图
+├── scripts/         # 本地启动脚本（dev-up.sh）
+├── rocketmq/        # Broker 配置
+├── docker-compose.yml
+└── .env.example     # 本地环境变量模板（切勿提交真实密钥）
+快速开始
+环境要求
+JDK 21、Node.js 22.12+、Docker Compose v2
+ffmpeg / ffprobe、tesseract（需包含 chi_sim 与 eng 语言包）
+启动步骤
+bash
+# 1. 复制配置模板并替换密码与 API Key
+cp .env.example .env
+# 2. 启动 MySQL / Redis / MinIO / Qdrant / RocketMQ（可选 QDRANT_ENABLED=false）
+./scripts/dev-up.sh
+# 3. 启动后端（默认 http://localhost:9090，健康检查 /health）
+set -a && source .env && set +a
+cd server && ./mvnw spring-boot:run
+# 4. 启动前端（默认 http://localhost:5173，免后端预览加 ?demo）
+cd ../client && npm ci && npm run dev
 
-```java
-Review analyze(TaskKey key) {
-    Plan plan = checkpoints.loadPlan(key).orElseGet(() -> {
-        Plan created = planner.plan(key.goal());
-        checkpoints.savePlan(key, created);
-        return created;
-    });
+Windows PowerShell 下请按 .env 中的变量手动注入环境变量后分别在 server/ 和 client/ 启动。
 
-    Review last = checkpoints.latestReview(key).orElse(null);
-    int completed = last == null ? 0 : last.round();
-    for (int round = completed + 1; round <= 2; round++) {
-        if (last != null && last.passed()) {
-            break;
-        }
-        if (last != null && last.needsEvidence()) {
-            var extra = mcp.searchVideo(key.mediaId(), last.missingTopics());
-            evidence.mergeBySegmentId(key, extra);
-        }
-        var draft = executor.write(plan, evidence.load(key), last);
-        last = critic.review(round, plan, draft);
-        checkpoints.saveReview(key, last);
-    }
-    return last;
-}
-```
+已知局限与下一步演进
 
-这里假设首轮候选证据已经准备好，且同一任务由一个消费者执行。第二轮仍未通过时，返回值保留未通过标记和缺失项，展示层据此提示哪些结论需要核对。
+以下问题在当前实现中仍然存在，也是后续计划优先推进的方向：
 
-### 2. Prefix Cache · 怎样减少连续追问的等待时间和费用？
-
-多轮问答里，系统规则和同一视频的固定背景会反复出现，而当前问题、当轮证据会变化。对按相同前缀复用计算的模型服务，如果把每轮都变的问题放在开头，即使后面有很长一段相同内容，也难以复用这部分计算。
-
-**我调整了提示词的排列顺序。** 把稳定的规则和视频背景放在前面，把每轮变化的内容留在后面。对每轮重新召回的证据，我仍然优先保证它和当前问题相关。这样可以兼顾缓存复用和回答质量。
-
-```text
-第 1 轮  [固定规则][视频背景] → [本轮证据][问题：为什么会超时？]
-第 2 轮  [固定规则][视频背景] → [对话历史][本轮证据][问题：怎么改？]
-```
-
-#### 实现示例 · 保持请求前缀稳定
-
-```java
-List<Message> buildMessages(String videoSummary, List<Message> history,
-                            String evidence, String question) {
-    List<Message> messages = new ArrayList<>();
-    messages.add(new Message("system", "依据视频证据回答，标注时间范围。"));
-    messages.add(new Message("user", "视频背景\n" + videoSummary));
-    messages.addAll(history);
-    messages.add(new Message("user", "本轮证据\n" + evidence
-            + "\n当前问题\n" + question));
-    return messages;
-}
-```
-
-同一视频的摘要生成后按版本保存，后续请求读取同一份文本。请求编号和当前时间放进调用日志，避免每轮都改变开头的内容。缓存是否命中，还要结合模型服务返回的缓存用量确认。
-
-在一段 60 分钟视频的 5 轮连续追问测试中，平均首个 Token 等待时间（TTFT）从 **2.4 秒降到 0.9 秒**，减少 1.5 秒，降幅为 **62.5%**。Token 成本降低约 **40%**。这组结果来自一次特定场景的对比。复测时我会固定视频、问题顺序和模型，单独记录首轮与后续轮次的耗时、缓存命中的输入 Token 数和实际费用，判断收益主要出现在哪几轮。
-
-### 3. 多模态 RAG · 老师只说“看这里”，怎么找到屏幕上的代码？
-
-这是我在设计检索时最在意的一类问题。以讲解递归的课程为例，老师可能只说“这里重复算了很多次”，函数名和递归表达式都在屏幕上。只检索转写文本容易漏掉函数名，只看截图又缺少老师对原因的解释。
-
-**我用时间轴把两种信息关联起来。** 我通过 FFmpeg 抽取音频和关键帧，把语音识别和画面文字识别交给独立的有界线程池并行处理。两条分支的完成顺序可能不同，所以合并时依据视频里的时间区间，把转写、OCR 文本和帧引用放进同一个 `VideoSegment`。这样即使某张截图先识别完，也能找到对应的讲解。
-
-下面是我用来说明设计的示例，时间和内容均为假设。
-
-| 视频时间 | 语音转写 | 屏幕文字 | 能回答的问题 |
-| --- | --- | --- | --- |
-| 12:00–13:00 | 这里重复算了很多次 | `fib(n-1) + fib(n-2)` | 哪段代码存在重复计算？ |
-| 13:00–14:00 | 算过的结果可以直接拿出来 | `memo[n]` | 老师后来用了什么办法？ |
-
-**我把“找相关章节”和“找到证据”拆成两步。** 先用语义相似度找出讨论重复计算的候选分块，再回到分块中的原始片段，结合语音和画面文字定位。对上面的例子，我希望用户问“哪里讲了缓存”时能命中第二段，问“为什么需要缓存”时还能找到第一段。
-
-**为什么同时使用 Embedding 和 BM25？** 用户问“怎么避免重复计算”时，老师可能说的是“把算过的结果存下来”，我用 Embedding 找到语义接近的讲解。用户直接问 `memo[n]` 时，我又希望保留对函数名、变量名等词项的检索能力，因此引入 BM25。两路分数的尺度不同，我用 RRF 根据候选在各自列表中的名次做融合，再用 Rerank 对少量候选精排，控制额外耗时。
-
-#### 实现示例 · 按片段编号融合两路排名
-
-假设语义检索依次返回 A、B，关键词检索依次返回 C、B。片段 B 在两路都排第二，融合时获得两次贡献。下面取平滑常数 60，B 得分为 `2/62`，高于只出现一次的 A 和 C 各自的 `1/61`。之后再用问题和原始片段做精排。
-
-```java
-List<Long> fuse(List<Long> semantic, List<Long> lexical, int limit) {
-    Map<Long, Double> scores = new HashMap<>();
-    for (List<Long> ranking : List.of(semantic, lexical)) {
-        int rank = 0;
-        for (Long segmentId : new LinkedHashSet<>(ranking)) {
-            rank++;
-            scores.merge(segmentId, 1.0 / (60 + rank), Double::sum);
-        }
-    }
-    return scores.keySet().stream()
-            .sorted(Comparator.<Long>comparingDouble(scores::get)
-                    .reversed().thenComparingLong(Long::longValue))
-            .limit(limit)
-            .toList();
-}
-```
-
-每路先按片段编号去重，避免同一片段因为包含多张相似截图而反复加分。最终保留片段编号，便于精排后取回起止时间、转写与画面文字。
-
-**我还想验证精排的收益。** 我会用同一批带标准时间段的问题，对比加入精排前后的前五条证据命中率、检索 P95 耗时，再判断增加的开销是否值得。
-
-### 4. 异步任务与 SSE · 怎样让用户尽快知道任务已受理？
-
-大文件上传和视频分析都有等待时间，但中断后需要恢复的内容不同。上传到一半，用户关心还剩多少数据要传。提交分析后，用户关心任务有没有被接收、现在处理到哪一步。我把这两段流程分开设计。
-
-**上传阶段**，我把文件拆成分片，服务端记录已经收到的分片。客户端重连后先查上传状态，只补传缺失的部分，集齐后再合并。这样一次网络中断造成的重传量就能控制在缺失分片的范围内。
-
-**分析阶段**，我用 RocketMQ 把耗时的解析移到后台，前端通过 SSE 接收阶段变化。新任务受理返回 `202`，已有可复用结果时可返回 `200`。如果用户关闭页面再回来，前端可以按任务条件重新查询进度。
-
-**我把两种等待分别处理。** 长任务期间，用户需要知道系统正在转写、检索还是生成报告，所以我按阶段推送进度。用户追问时，最关心的是多久能看到第一段回答，因此我用 SSE 增量返回生成内容。前面做的 Prefix Cache 优化缩短模型产生首个 Token 的等待，流式返回让用户能边生成边阅读。
-
-#### 实现示例 · 续传时只补缺失分片
-
-```java
-List<Integer> missingParts(int partCount, Set<Integer> uploaded) {
-    return IntStream.range(0, partCount)
-            .filter(index -> !uploaded.contains(index))
-            .boxed()
-            .toList();
-}
-```
-
-这里的分片从 0 开始编号。假设一个文件分为 5 片，服务端已确认第 0、1、3 片写入成功，重连后只需补传第 2、4 片。合并前服务端还要按上传会话确认分片齐全、大小正确。
-
-#### 实现示例 · 分开推送任务阶段和回答内容
-
-```java
-void sendStage(SseEmitter stream, String stage) throws IOException {
-    stream.send(SseEmitter.event().name("stage").data(stage));
-}
-
-void sendAnswerDelta(SseEmitter stream, String text) throws IOException {
-    stream.send(SseEmitter.event().name("delta").data(text));
-}
-```
-
-任务状态更新时调用 `sendStage`，模型每生成一段文本就调用 `sendAnswerDelta`。前端用阶段事件更新进度，用增量事件追加回答。连接中断后，任务仍由后台消费者执行，页面重连时可以先查询已保存的任务状态。
-
-**我怎么衡量效果？** 在 200 并发压测中，提交接口的 P99 响应时间控制在 45 ms 以内。这个指标能回答“用户多久知道任务已受理”。如果后台消费速度跟不上，用户仍然要等很久。下一轮压测我会同时记录排队时长和从提交到报告生成的总耗时。
-
-## 如果再做一轮，我会优先改什么？
-
-我会先验证时间戳能否真正帮助用户找到答案。报告引用了一个存在的时间段，仍然可能把“提出问题”和“给出解法”混在一起。以递归示例为例，用户问“怎么改”却跳回原始递归代码，即使主题相关，这次定位也没有完成任务。
-
-1. **先标注证据。** 为同一段视频准备三类问题，分别依赖语音、画面、跨片段信息。每题标出可接受的时间区间和必须覆盖的事实。
-2. **再定位错误发生在哪一步。** 正确片段没进入候选集就检查抽取与召回，进入候选却排得太后就检查排序，证据已交给模型却引用错误就检查生成与校验。
-3. **最后验证异常恢复。** 分别在转写完成后、校验完成后中断任务，再恢复同一任务并统计外部调用次数。然后换一个分析目标，确认视频材料可以复用，新报告按新目标生成。
+检索评测集与量化基准：已实现 BM25 + Embedding + RRF + Rerank（含远程 /v1/rerank 接入与本地精排降级），后续需整理带标准时间戳的问答评测集，定量对比各路召回与远程 Rerank 的 Recall@K / MRR。
+Prefix Cache 真实账单实测：已落地静态前缀前置与客户端 SHA-256 前缀复用追踪，下一步需结合支持 Prompt/Prefix Caching 的线上模型接口补齐真实 cached tokens、TTFT 与 Token 成本对照报告。
+跨存储恰好一次语义：目前 MySQL、Redis、MinIO 与 RocketMQ 之间依赖事务 + 锁 + 幂等键 + 失败重试达到最终可用，并未宣称跨存储全局恰好一次；删除任务与在途消费之间的极端竞态仍需进一步演练收敛。
+端到端压测与真实 OCR 质量评估：已有记录以单元/回归和合成微基准为主，后续需要在完整 Docker 依赖环境下补齐真实长视频的排队时长、消费吞吐、端到端时延及中文 OCR 效果对比。
+独立 MCP Server 传输层：当前 McpToolRegistry / VideoMcpToolServer 提供进程内 MCP tools/list、tools/call 协议适配，后续可扩展 stdio / HTTP SSE 传输层供外部 MCP 客户端直接接入。
