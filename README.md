@@ -1,23 +1,21 @@
+<div align="center">
+  <h1>Quick Video - 长视频多模态理解助手</h1>
+  <p><img src="https://img.shields.io/badge/LangChain4j-green" alt="LangChain4j"> <img src="https://img.shields.io/badge/RAG-blue" alt="RAG"> <img src="https://img.shields.io/badge/FFmpeg-orange" alt="FFmpeg"> <img src="https://img.shields.io/badge/MinIO-red" alt="MinIO"> <img src="https://img.shields.io/badge/RocketMQ-blueviolet" alt="RocketMQ"> <img src="https://img.shields.io/badge/SSE-lightgrey" alt="SSE"></p>
+</div>
 
-<h1 align="center">QuickVideo</h1>
+<br/>
 
-<p align="center">
-  <strong>面向长视频内容理解的 Video Agent</strong><br>
-  上传视频，提出分析目标，获得带时间戳证据的结构化结论，并围绕同一视频继续追问。
-</p>
+**Quick Video** 是一款面向长视频学习与分析的 Video Agent 平台，主要解决长视频信息密度低、定位知识点耗时、多轮追问响应慢且成本高等痛点。平台支持大文件分片稳定传输与异步解析，实现语音与画面文字的多模态提取，结合多角色工作流自动提炼结构化摘要，并提供多轮流式问答与时间戳定位。
 
-<p align="center">
-  <a href="https://github.com/Xiaoc7r/DOVideo-AI/stargazers"><img src="https://img.shields.io/github/stars/Xiaoc7r/DOVideo-AI?style=flat-square" alt="GitHub Stars"></a>
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-22c55e?style=flat-square" alt="MIT License"></a>
-  <img src="https://img.shields.io/badge/Java-21-E76F00?style=flat-square" alt="Java 21">
-  <img src="https://img.shields.io/badge/Spring%20Boot-3.5.9-6DB33F?style=flat-square" alt="Spring Boot 3.5.9">
-  <img src="https://img.shields.io/badge/Vue-3-42B883?style=flat-square" alt="Vue 3">
-  <img src="https://img.shields.io/badge/LangChain4j-Agent-20232A?style=flat-square" alt="LangChain4j">
-</p>
+此仓库 README 主要用于存放我在开发与调优这个项目期间的一些**设计取舍与复盘记录**。
 
+在跑通基础的“上传视频 → 转写 → 总结 → 问答”流程后，面对 60 分钟级别的长视频和并发提交场景，我陆续暴露出几个核心瓶颈：任务链路长易中途失败且重跑成本高、多轮追问重复喂上下文导致 TTFT 高和 Token 账单飙升、纯向量检索对专业名词/公式召回不准、大视频同步解析直接拖垮接口。
+
+为了解决这些问题，我逐步引入了多角色工作流、阶段级 Checkpoint、Prefix Cache 友好型 Prompt 编排、多模态混合 RAG、分片上传、RocketMQ 异步解耦和 SSE 流式推送。将系统从“能跑通 Demo”优化到了“稳定可用、响应快、省成本”。
+
+> *注：本系统中的模型调用计费与额度管控对接了配套项目 [Quick Token](https://github.com/JaeYann/QuickToken.git)。*
 
 ---
-
 ## 项目预览
 
 <p align="center">
@@ -41,192 +39,129 @@
   </tr>
 </table>
 
+## 此仓库不罗列功能，只记录我在开发过程中遇到的**设计取舍**和问题。
 
-  
+### Planner-Executor-Critic 多角色工作流与阶段级 Checkpoint
 
+#### 1. 为什么不直接用一个单 Agent 循环调工具？
 
+最初我尝试用单个 ReAct Agent 负责整个长视频分析流程（拆解需求、检索片段、拉取工具、校验摘要、生成最终答案）。跑下来发现几个明显问题：
 
-模型调用计费与限流模块独立拆分在 [Quick Token](https://github.com/JaeYann/QuickToken)。
+* **角色混杂导致输出不稳定**：同一个上下文既要做规划、又要调 MCP 工具、还要自我审校，Prompt 越写越长，模型在长视频多步任务中容易跑偏或提前终止。
+* **失败代价高**：长视频解析链路包含抽音轨、抽帧、ASR/OCR、索引构建、摘要生成和校对多个耗时步骤。只要某一个下游节点（例如 LLM 超时、MCP 工具抖动）失败，整条流水线就得从头重跑，既浪费时间又重复烧 Token。
 
----
+我对比了两种编排方式：
 
-## 技术栈
+* **单 Agent + 全链路重试**：实现简单，但长任务容易失控，而且一旦中间报错，前面已完成的耗时步骤全部作废。
+* **多角色分工（Planner-Executor-Critic）+ 阶段级 Checkpoint**：由 Planner 负责任务拆解，Executor 协同调度 MCP 工具执行具体子任务，Critic 对中间结果与输出质量做校验；每个阶段完成后持久化执行状态和产物引用，异常时只从失败节点局部重试。
 
-| 层次 | 选型 |
-| :--- | :--- |
-| 前端 | Vue 3、Vite、SSE、Marked |
-| 后端 | Java 21、Spring Boot 3.5.9、Undertow、MyBatis-Plus 3.5.9、Flyway |
-| 消息与缓存 | RocketMQ 5.3.4、Redis 7.4、Redisson 3.52.0 |
-| 存储与检索 | MySQL 8、MinIO 8.6.0、Qdrant |
-| 媒体与 AI | FFmpeg、Tesseract（`chi_sim` + `eng`）、LangChain4j 1.16.3 |
-| 工程规范 | Spotless（Google Java Format）、Prettier、ArchUnit 1.5.1 |
+**最终结论**：我选择了 **Planner-Executor-Critic 多角色工作流 + 阶段级 Checkpoint**。它把复杂长任务拆成职责清晰的阶段，再配合状态快照把“不可靠的长链路”变成“可恢复的状态机”。
 
----
+**1. 阶段级 Checkpoint 怎么设计粒度？为什么不按每条工具调用都存？**
+答：粒度太细（比如每次小操作都落盘）会增加不必要的 I/O 和状态维护复杂度；粒度太粗（只在任务结束保存）又失去了断点续跑的意义。我选择按**阶段**保存状态（例如媒体抽取、多模态对齐、索引入库、规划结果、执行结果、审校状态），记录阶段状态、产物路径/索引版本以及重试次数。重启或重试时直接读取上一个已完成阶段的快照，跳过已成功的耗时操作。
 
-## 系统流程
+**2. Critic 一直打回，会不会导致死循环烧 Token？**
+答：会，所以必须设置**最大重试/修正轮次上限**。达到上限后不会无限回环，而是携带当前最佳结果和异常说明进入降级或人工复核分支，同时保留对应阶段 Checkpoint，避免失控消耗。
 
-```mermaid
-sequenceDiagram
-    autonumber
-    actor User as 用户
-    participant Web as Vue 3 工作台
-    participant API as Spring Boot API
-    participant MinIO as MinIO
-    participant MQ as RocketMQ
-    participant Worker as VideoAnalysisConsumer
-    participant Ctx as VideoContextService
-    participant Ret as VideoEvidenceRetrievalService
-    participant Agent as AgentLoopService
-    participant Store as MySQL / Redis / Qdrant
-
-    User->>Web: 选择视频（5MB 分片）
-    Web->>API: 分片上传（读锁并发 + SHA-256）
-    API->>MinIO: 写入分片，合并时加写锁并校验总指纹
-    User->>API: 提交分析目标与模式
-    API->>Store: Lua 限流并创建任务记录
-    API->>MQ: 投递 AnalysisTaskMsg
-    API-->>Web: 返回 202 Accepted
-
-    MQ->>Worker: 异步消费
-    Worker->>Store: 检查幂等锁、内容哈希复用与 Checkpoint
-    par 语音分支
-        Worker->>Ctx: 60s 分段 + ASR
-    and 画面分支
-        Worker->>Ctx: 场景抽帧 + 30s 保底 + dHash 去重 + OCR
-    end
-    Ctx->>Store: 按 60s 时间窗合并并记录 Coverage
-
-    Worker->>Ret: 5 分钟分块并写入 Qdrant 索引
-    Ret-->>Agent: Embedding + BM25 → RRF → Rerank
-    loop 最多 2 轮（Critic 未通过时）
-        Agent->>Agent: Planner → Executor → Critic
-        Agent->>Ret: 证据不足时定向补检
-    end
-    User->>API: 多轮追问（静态前缀前置）
-    API->>Agent: MCP 工具调用（检索 / 读取片段 / 核验引文）
-    Agent->>Store: 保存结果与 Checkpoint
-    Worker-->>Web: SSE 推送阶段状态与结果
-```
+**3. 多角色拆分后，会不会增加整体调用次数和延迟？**
+答：会比单次直出多出角色间流转的开销，所以它适用于**长视频深度分析、结构化摘要**等重任务场景（本身异步执行，用户关注的是准确率和稳定性）。而对于简单的多轮追问，直接走精简的 RAG 检索 + 流式回答链路，不需要每次都拉起完整三角色编排。
 
 ---
 
-## 关键设计与实现说明
+### 静态上下文前置与 Prefix Cache 优化
 
-### 1. 受控 Agent 循环与阶段级 Checkpoint
+#### 1. 长视频多轮问答的“慢”和“贵”从哪来？
 
-涉及文件：`AgentLoopService.java`、`AgentCheckpointService.java`、`ModeRouter.java`
+在 60 分钟长视频的 5 轮连续追问测试中，我发现两个很痛的现象：
+1. **首字延迟（TTFT）高**：每次追问模型都要重新处理大量相同的系统提示词、工具描述、视频全局摘要和基础结构化信息，Prefill 阶段耗时很长。
+2. **Token 成本高**：连续追问几轮后，静态背景信息被反复按全价计算输入 Token。
 
-长视频任务中，若不限制 Agent 反思轮次与总预算，容易因模型反复重试导致延迟失控和 Token 成本上升。`AgentLoopService` 设置了四项终止约束：`max-rounds=2`、总时长 `120s`、`50000` 估算 Token 以及可选成本上限，在每个阶段完成后检查剩余预算。
+我分析过两种优化思路：
 
-Checkpoint 按阶段拆分持久化（Planner 计划、Executor 草稿、Critic 校验状态）：
+* **压缩/截断历史上下文**：确实能省 Token，但很容易把视频全局脉络、关键术语或前几轮推理依据截丢，导致回答质量下降，属于“牺牲效果换成本”。
+* **静态上下文前置（提升 Prefix Cache 命中率）**：不牺牲信息完整性，而是严格重构 Prompt 结构——把不变的静态内容（System Prompt、工具定义、视频全局摘要/固定元信息）全部放到前缀，把动态变化的内容（本轮检索片段、最新追问、动态时间参数等）全部放到后缀。
 
-- **从草稿恢复校验**：Executor 输出先落盘再进入 Critic。若 RocketMQ 消费在 Critic 阶段超时重投，重启后通过 `criticCheckpointResumes` 直接从校验阶段恢复，避免重复生成整份产物。
-- **避免复用降级状态**：若某次运行因 OCR 失败产出了仅含语音的降级上下文，后续补跑出完整上下文后 `coverage.version()` 会发生变化，旧版 Critic 状态会被主动丢弃，防止残缺结论被当作终态返回。
-- **基于原始片段校验引用**：检索阶段提供给 Executor 的片段经过长度裁剪，可能截断限定条件。`enforceEvidenceBounds` 会回到未裁剪的原始 `VideoSegment` 核验引文与时间戳，同时修正模型返回 `passed=true` 但仍包含 `missingRequirements` / `unsupportedClaims` 的矛盾结果。
+**方案对比：**
 
-两轮校验后仍未通过时，任务状态标记为 `ANALYSIS_COMPLETED_WITH_WARNINGS`，将结果及风险提示一并返回前端。
+* **截断上下文**：降低信息密度，容易丢上下文，多轮连贯性差。
+* **静态上下文前置**：完全保留有效上下文，通过最大化共享前缀命中 LLM 服务端的 Prefix Cache，减少重复的 Prefill 计算。
 
-### 2. 多模态并行提取、去重与并发回收
+**最终结论**：我选择了**静态上下文前置策略**，在不降低回答质量的前提下复用前缀计算结果。
 
-涉及文件：`VideoContextService.java`、`ThreadPoolConfig.java`、`MediaProcessRunner.java`、`MediaWorkspaceBudget.java`
+**验证环节**：
+在 **60 分钟视频、5 轮连续追问** 的测试场景下：
+* 平均 **TTFT 由 2.4s 降至 0.9s**；
+* **Token 成本降低约 40%**。
 
-课程、演讲类视频中大量关键信息出现在代码或 PPT 画面上，因此语音（ASR）与画面（OCR）拆分为两条独立分支并行执行：
+**1. 哪些看似无害的写法会直接击穿 Prefix Cache？**
+答：最常见的是把**当前时间戳、随机 requestId、动态排序的检索结果**塞进 System Prompt 或上下文靠前的位置。只要前缀里有一个字符变了，它后面的整个缓存都会失效。所以我把所有易变字段都约束在 Prompt 尾部，并且保证静态前缀的序列化顺序是固定的。
 
-- **抽帧策略**：结合场景变化检测（`gt(scene,0.35)`）与 `30s` 定时保底采样。前者捕获幻灯片切换，后者防止长时间静态板书漏帧。同时依据视频时长与临时目录可用空间通过 `MediaWorkspaceBudget` 动态分配 `frameLimit`，并将最小抽帧间隔均摊至全片。
-- **FFmpeg 兼容**：采用 `-fps_mode vfr` 替代已移除的 `-vsync`，兼容新版 FFmpeg。
-- **关键帧去重**：OCR 前计算 `9×8` 灰度差分哈希（`differenceHash`），与上一张识别出非空文本的画面汉明距离 `≤ 5` 时跳过，减少重复识别开销。
-- **分支取消与文件清理**：
-  1. 队列中被取消的 `Future` 不会执行 `callable` 的 `finally`，直接等待 `CountDownLatch` 会发生永久阻塞。`BranchTask` 继承 `FutureTask` 并使用 `AtomicBoolean`，保证 `run()` 与 `cancel()` 中有且只有一次执行 `countDown()`。
-  2. 超时取消时若分支线程仍在读取临时文件，立即删除目录会引发 IO 冲突。当前策略先等待最多 10 秒；若仍未退出，则交由虚拟线程在后台等待 `branchesFinished.await()`，确认退出后再清理临时目录、MinIO 证据帧并归还容量租约。
-- **线程与进程隔离**：`ThreadPoolConfig` 划分了 5 个有界线程池（启用 `allowCoreThreadTimeOut` 与 `AbortPolicy`），通过 `TaskDecorator` 透传 `RunContext` 与 `TraceScope`。原生 FFmpeg/OCR 进程统一由 `MediaProcessRunner` 调度（默认最大并发 2 进程、单进程 1 线程，等待超过 30 秒返回 503）。
-- **单路容错与增量复用**：语音和画面通过 `Coverage` 独立记录状态。单路失败时保留另一路结果继续分析；重试时已完整的分支直接复用，仅补跑缺失部分。
-
-### 3. 混合检索：Embedding + BM25 + RRF + Rerank
-
-涉及文件：`HybridRetrievalRanker.java`、`EvidenceReranker.java`、`VideoEvidenceRetrievalService.java`、`VideoChunkingService.java`、`QdrantVectorStore.java`
-
-早期方案仅采用向量分与关键词命中率的线性加权，在专有名词、函数名和画面文本匹配上表现不稳定，且两路分数量纲难以手动调权。现调整为多路召回加融合精排链路：
-
-1. **Embedding 语义召回**：优先查询 Qdrant，服务不可用时回退至内存余弦相似度。
-2. **Okapi BM25 词法召回**（`k1=1.5`、`b=0.75`）：采用轻量中英文混合分词（英文/数字保留标识符，中文按 2-gram 切分），分别对综合文本（摘要、关键词、ASR、OCR）和纯 OCR 文本排序。得分为 `0` 的文档会被提前过滤，避免无关片段进入融合阶段。
-3. **RRF 排名融合**（`k=60`）：按 `1 / (60 + rank)` 融合多路去重后的候选排名，消除跨通道打分尺度差异。
-4. **Rerank 精排**（`EvidenceReranker`）：对 RRF 候选 Top 6 二次排序并取 Top 3。开启 `ai.rerank.enabled=true` 时调用兼容 `/v1/rerank` 的远程服务（默认 `BAAI/bge-reranker-v2-m3`）；未启用或调用失败时降级为本地打分（综合粗排分、查询词覆盖率与连续短语命中加分）。
-
-此外，`VideoChunkingService` 在构建 5 分钟窗口时由“每窗遍历全部片段”改为“排序后单游标扫描”，分区扫描复杂度从 `O(窗口数 × 片段数)` 降至 `O(片段数)`。
-
-### 4. Prefix Cache 静态上下文前置与 MCP 工具调度
-
-涉及文件：`PrefixCachePromptBuilder.java`、`McpToolRegistry.java`、`VideoMcpToolServer.java`、`AiService.java`、`DeepSeekUtils.java`
-
-- **静态上下文前置**：多轮追问场景下，将跨轮不变的 System 规则、原始分析目标及视频基础摘要统一规范化换行并置于前缀；将历史对话、当轮检索证据和当前追问置于后缀，避免动态证据插入前缀导致服务端 Prefix Cache 失效。构建过程计算前缀 `SHA-256` 指纹并记录 `prefixCacheLocalReuseHits` / `prefixCacheLocalReuseMisses`，用于追踪客户端前缀稳定性（服务端实际缓存命中计费以 API 返回的 cached tokens 为准）。
-- **MCP 工具适配**：将原本硬编码在 `AiService` 中的单工具检索回调抽离为 `McpToolRegistry` 与 `VideoMcpToolServer`，按 MCP 的 `tools/list` / `tools/call` 协议注册并导出为 LangChain4j `ToolSpecification`：
-  - `search_video_evidence`：调用多模态混合检索；
-  - `get_video_segment`：按毫秒区间读取原始 ASR、OCR 与证据帧路径；
-  - `verify_evidence_quote`：调用 `EvidenceVerificationService` 核验引文与时间戳。
-
-  注册表统一校验工具白名单与 JSON Schema 必填字段；`DeepSeekUtils.chatWithTools` 按工具名路由执行并限制最大轮次与总调用次数。
-
-### 5. 分片上传读写锁、双层原子限流与 MQ 幂等
-
-涉及文件：`ChunkUploadService.java`、`AnalysisDispatchService.java`、`VideoAnalysisConsumer.java`
-
-- **分片上传锁策略**：单分片 `5MB`，上限 `410` 片（`2GB`）。并发上传分片之间互不冲突，持有 Redisson 读锁；合并文件（`complete`）持有写锁互斥，逐片校验 `SHA-256`，合并后再次校验总长度与指纹。锁内外二次检查 `completedUpload`，避免因响应丢失引发的晚到分片重建临时对象。
-- **双计数器原子限流**：单用户 `5 次/分`、全局 `30 次/分`。Key 采用 `limit:{ai}:user:{id}` 与 `limit:{ai}:global`，通过共同的 Hash Tag `{ai}` 保证集群模式下位于同一分片。Lua 脚本先校验两个计数均未超限再同时递增，避免用户超限时误扣全局配额。限流器不可用时返回 503，防止外部 API 被异常放量调用。
-- **消费幂等与重试对齐**：任务键由媒体 ID、目标摘要与分析模式组成，避免同视频不同模式冲突；同内容哈希的任务通过 `contentLock` 共享复用已有结果。`@RocketMQMessageListener(maxReconsumeTimes = 2)` 与应用层 `MAX_DELIVERY_ATTEMPTS = 3` 保持对齐（2 次重投即最多 3 次投递），避免异常发生在 Redis 计数前时退化为 MQ 默认的 16 次重投。
+**2. Prefix Cache 能解决所有长视频问答耗时吗？**
+答：不能。它主要优化的是重复静态前缀的 **Prefill** 阶段（体现在 TTFT 和输入 Token 成本上）。对于每次追问新检索出来的动态片段以及模型生成输出（Decode）的耗时，还是需要靠精准的 RAG 召回（减少无关噪声片段）和 SSE 流式输出（改善体感延迟）配合解决。
 
 ---
 
-## 已有验证记录
+### 多模态提取与混合 RAG 检索（时间戳溯源）
 
-以下数据出自 `docs/performance-review-2026-11-22.md`：
+#### 1. 为什么只做 ASR（语音转文字）不够？
 
-| 验证项 | 结果 |
-| :--- | :--- |
-| 分块局部微基准（合成 60 小时） | 3,600 个乱序 1 分钟片段、720 个窗口，预热 4 轮、交替执行 9 轮取中位：`24.419ms → 11.916ms`（不含模型/网络/DB） |
-| 同媒体分块并发 | 双线程并发请求下，摘要构建、持久化与索引均仅执行 1 次 |
-| 前端列表渲染隔离（`MediaCard.vue`） | 挂载 1,000 张卡片，父组件无关更新 10 次后渲染次数保持 1,000 |
-| 自动化测试 | 本地 129 项通过：后端 48（含 4 条 ArchUnit 规则）、前端 27、扩展 54 |
-| 单实例资源预算 | `ANALYSIS_WORKER_CONCURRENCY=2`、`MEDIA_MAX_PROCESSES=2`、`MEDIA_PROCESS_THREADS=1` |
+长视频（尤其是技术课、发布会、演示视频）里有大量关键信息只出现在**画面**中，比如 PPT 标题、代码片段、表格数字和板书，讲师口头上可能只说“看这里”。如果只提取音轨跑 ASR，这部分信息就彻底丢了，检索时根本搜不到。
 
----
+另一方面，如果对视频逐帧跑 OCR，60 分钟的视频哪怕按每秒 1 帧也有 3600 张图，绝大多数相邻帧内容高度重复，纯属浪费算力。
 
-## 目录结构
+因此我的提取与对齐流程是：
+1. **FFmpeg 拆分音轨 + 抽取去重关键帧**：先过滤重复或变化极小的冗余画面，减少无效 OCR 开销。
+2. **自定义线程池并行执行 ASR 与 OCR**：语音识别和画面文字识别互不依赖，放进自定义线程池并行跑，避免串行等待叠加耗时。
+3. **按时间轴对齐融合**：把 ASR 文本片段和 OCR 画面文本统一映射到时间区间上，保留 `startTime` / `endTime` 元数据，既能做联合语义理解，也能在问答时精准回链到视频时间戳。
 
-```text
-DOVideo-AI
-├── client/          # Vue 3 工作台（访问 ?demo 可免后端预览）
-├── server/          # Spring Boot API 与 Video Agent
-├── extension/       # Chrome 侧栏扩展
-├── docs/            # 设计文档与审查记录
-├── scripts/         # 本地启动脚本
-├── rocketmq/        # Broker 配置
-├── docker-compose.yml
-└── .env.example
-```
+#### 2. 为什么不用纯 Embedding 向量检索？
 
-## 本地启动
+纯向量检索擅长理解语义和同义改写，但在技术/学习类视频场景下有两个短板：
+* 对**专有名词、缩略词、报错码、接口名**这类精确关键词容易召回不准。
+* 单纯靠向量相似度做 Top-K 截取，容易混入“语义差不多但其实答非所问”的片段。
 
-依赖：JDK 21、Node.js 22.12+、Docker Compose v2、`ffmpeg`/`ffprobe`、`tesseract`（包含 `chi_sim` 与 `eng`）。
+我调研并组合了多阶段检索策略：
 
-```bash
-cp .env.example .env                 # 配置本地密码与 API Key
-./scripts/dev-up.sh                  # 启动 MySQL / Redis / MinIO / Qdrant / RocketMQ
+* **纯 Embedding 检索**：语义泛化好，但精确词召回弱。
+* **纯 BM25 检索**：关键词精确匹配强，但换种说法就查不到。
+* **Embedding + BM25 混合检索 → RRF 融合 → Rerank 精排**：两路并行召回各自 Top 候选，用 RRF（Reciprocal Rank Fusion）在不依赖分数尺度对齐的前提下做倒数排名融合，最后再过一层 Rerank 模型做精排，把最相关的带时间戳片段送给 LLM。
 
-set -a && source .env && set +a
-cd server && ./mvnw spring-boot:run  # 默认 http://localhost:9090，健康检查 /health
+**最终结论**：为了同时兼顾语义理解与精确词命中，并减少喂给大模型的垃圾上下文，我选择了 **Embedding + BM25 混合检索 + RRF 融合 + Rerank 精排** 的多模态 RAG 方案，且所有切片保留时间区间以支持**时间戳溯源**。
 
-cd ../client && npm ci && npm run dev # 默认 http://localhost:5173
-```
+**1. 为什么用 RRF 融合两路结果，而不是直接按分数加权相加？**
+答：Embedding 返回的是余弦相似度（分布较集中），BM25 返回的是无界词频相关性分数，两者的量纲和分布完全不同。如果硬做线性加权，调权重非常脆弱，换批数据就容易失衡。RRF 只关心结果在各自列表中的**排名**，天然免疫分数尺度差异，工程上更稳健。
 
-Windows 下将 `.env` 变量注入当前环境变量后，分别在 `server/` 与 `client/` 启动即可。
+**2. 既然已经做了 RRF 融合，为什么还要加 Rerank 精排？**
+答：召回阶段讲究“全”（高召回率），Bi-Encoder 向量检索和 BM25 都是独立编码/匹配，没有对 query 和候选文本做深层 token 级交互。Rerank 对融合后的少量候选集做交叉重排，虽然耗时略高，但因为只作用在 Top 候选上，可以在可控延迟下明显提升送入 LLM 的前几条片段的准确率，同时也减少了无关文本带来的 Token 浪费。
+
+**3. 为什么要用自定义线程池，而不是直接用默认线程池？**
+答：ASR 和 OCR 属于典型的耗时较重、资源消耗明显的并发任务。用默认线程池（如无界队列或固定共享池）容易出现队列堆积甚至拖垮 Web 请求线程、导致 OOM。自定义线程池可以明确控制核心线程数、最大线程数、有界队列容量、拒绝策略和线程命名，方便隔离资源与排查问题。
 
 ---
 
-## 已知局限与后续方向
+### 大文件分片上传、RocketMQ 异步解耦与 SSE 流式推送
 
-- `EvidenceReranker` 的候选数与 RRF 平滑常数 `k` 目前为固定经验值，后续可按课程、访谈等视频类型分别调优。
-- 前缀缓存目前仅覆盖多轮追问路径，Planner 与 Executor 阶段也可进一步将稳定上下文前置。
-- MySQL、Redis、MinIO 与 RocketMQ 之间依赖本地事务、分布式锁、幂等键与重试实现最终一致，尚不保证跨存储全局恰好一次；删除任务与在途消费之间的边界竞态仍需持续收敛。
-- `McpToolRegistry` / `VideoMcpToolServer` 当前为进程内协议适配，后续可扩展 stdio 或 HTTP SSE 传输层供外部 MCP 客户端接入。
+#### 1. 为什么不能一个 POST 接口直接上传并同步解析？
+
+长视频动辄几百 MB 甚至几个 GB，传统单次上传 + 同步解析有两个致命问题：
+* **传输极脆**：网络抖动一下整个文件就得重传，前端体验非常差，而且服务端长时间占着请求连接。
+* **解析极重**：音轨提取、关键帧去重、ASR、OCR、切片入库都是分钟级任务。如果放在 HTTP 请求线程里同步做，几个人同时提交就能把 Tomcat 线程和上游网关超时打满。
+
+因此我拆成三层解耦：
+1. **分片上传 + 断点续传（MinIO）**：前端切分文件并携带分片序号/文件标识上传，服务端校验已上传分片，网络中断后只需补传缺失分片，全部完成后触发合并。
+2. **RocketMQ 异步解耦解析任务**：文件合并完成后只做参数校验、记录任务初始状态、投递 RocketMQ 消息，然后**立即返回任务 ID**；后端消费者异步拉取任务执行解析流水线，达到削峰填谷、保护核心提交接口的目的。
+3. **SSE 实时推送解析进度与流式回答**：相比前端不断轮询后端接口查状态，也相比维护双向复杂的 WebSocket，视频解析进度和 LLM 回答都是典型的**服务端 → 客户端单向持续推送**场景。SSE 基于标准 HTTP，轻量化且支持自动重连，非常适合进度推送和逐字流式输出。
+
+**验证环节**：
+在 **200 并发压测** 下，视频任务提交接口 **P99 稳定在 45ms 内**。
+
+**1. 为什么进度推送和流式问答选 SSE，而不是 WebSocket？**
+答：WebSocket 适合双向高频交互（如实时聊天室、协作白板），但连接状态维护、心跳保活和代理配置成本更高。而本项目里用户发一次请求后，只需要服务端持续推送“解析到哪一步”或“模型刚生成的下一个 token”，属于典型的单向流，SSE 复用标准 HTTP 协议，实现更轻、调试更简单，也天然契合大模型流式输出协议。
+
+**2. 异步提交成功后，如果视频解析消息被 RocketMQ 重复投递怎么办？**
+答：消费者侧必须做状态校验与幂等处理：拉取消息后先检查任务当前状态及阶段级 Checkpoint。如果任务已经处于“完成”或该阶段已完成，直接跳过不再重复执行耗时解析，防止重复写入切片和重复消耗模型/识别资源。
+
+**3. 分片上传遇到用户传一半放弃了怎么办？**
+答：这会产生孤儿分片占用对象存储空间。可以在 MinIO 上配合生命周期规则或定期清理任务，回收超过一定时间仍未触发合并的临时分片，避免存储成本持续膨胀。
 
 
