@@ -1,6 +1,6 @@
 # DoVideoAI Web
 
-DoVideoAI 的 Vue 3 前端，包含视频上传、Agent 分析、证据查看与继续追问。
+DoVideoAI 的 Vue 3 前端，包含视频上传、Agent 分析、证据查看与继续追问等。
 
 ```bash
 npm ci
