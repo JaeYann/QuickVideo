@@ -44,25 +44,26 @@
 
   
 
-> 配套计费底座：[Quick Token — 计费与账单管理系统](https://github.com/JaeYann/QuickToken)（可将模型调用的 Token 计费、额度扣减与限流解耦为独立服务）。  
-> `<!-- 说明：若本仓库基于 Xiaoc7r/DOVideo-AI（MIT License）二次开发/改造。 -->`
+
+
+模型调用计费与限流模块独立拆分在 [Quick Token](https://github.com/JaeYann/QuickToken)。
 
 ---
 
-## 核心技术栈
+## 技术栈
 
-| 层次 | 技术与版本 | 用途 |
-| :--- | :--- | :--- |
-| 前端工作台 | Vue 3、Vite、SSE、Marked | 分片上传、任务管理、实时阶段推送、安全 Markdown 渲染 |
-| 后端 API | Java 21、Spring Boot 3.5.9、Undertow、MyBatis-Plus 3.5.9、Flyway | 鉴权、媒体管理、任务调度与数据库迁移 |
-| 异步与协调 | RocketMQ 5.3.4（starter 2.3.0）、Redis 7.4、Redisson 3.52.0 | 异步削峰、分布式锁、限流、Checkpoint 缓存与消费幂等 |
-| 存储与检索 | MySQL 8、MinIO 8.6.0、Qdrant | 业务与 Checkpoint 持久化、视频/证据帧对象存储、向量召回 |
-| 媒体与 AI | FFmpeg / FFprobe、Tesseract（`chi_sim` + `eng`）、LangChain4j 1.16.3 | 音轨切片、场景抽帧、OCR、Agent 推理与 Embedding |
-| 工程治理 | Spotless（Google Java Format）、Prettier、ArchUnit 1.5.1 | 代码格式、4 条分层架构规则与回归测试 |
+| 层次 | 选型 |
+| :--- | :--- |
+| 前端 | Vue 3、Vite、SSE、Marked |
+| 后端 | Java 21、Spring Boot 3.5.9、Undertow、MyBatis-Plus 3.5.9、Flyway |
+| 消息与缓存 | RocketMQ 5.3.4、Redis 7.4、Redisson 3.52.0 |
+| 存储与检索 | MySQL 8、MinIO 8.6.0、Qdrant |
+| 媒体与 AI | FFmpeg、Tesseract（`chi_sim` + `eng`）、LangChain4j 1.16.3 |
+| 工程规范 | Spotless（Google Java Format）、Prettier、ArchUnit 1.5.1 |
 
 ---
 
-## 系统主流程
+## 系统流程
 
 ```mermaid
 sequenceDiagram
@@ -76,181 +77,156 @@ sequenceDiagram
     participant Ctx as VideoContextService
     participant Ret as VideoEvidenceRetrievalService
     participant Agent as AgentLoopService
-    participant Store as MySQL + Redis + Qdrant
+    participant Store as MySQL / Redis / Qdrant
 
-    User->>Web: 选择长视频（5MB 分片）
-    Web->>API: 分片上传（Redisson 读锁并发 + SHA-256 校验）
+    User->>Web: 选择视频（5MB 分片）
+    Web->>API: 分片上传（读锁并发 + SHA-256）
     API->>MinIO: 写入分片，合并时加写锁并校验总指纹
-    User->>API: 提交分析目标与模式（可选自动路由）
-    API->>Store: Lua 原子双计数器限流 + 创建任务记录
+    User->>API: 提交分析目标与模式
+    API->>Store: Lua 限流并创建任务记录
     API->>MQ: 投递 AnalysisTaskMsg
-    API-->>Web: 立即返回（202 Accepted）
+    API-->>Web: 返回 202 Accepted
 
-    MQ->>Worker: 异步消费（maxReconsumeTimes=2）
+    MQ->>Worker: 异步消费
     Worker->>Store: 检查幂等锁、内容哈希复用与 Checkpoint
-    par 语音分支（asrExecutor）
-        Worker->>Ctx: 音频 60s 分段 + ASR
-    and 视觉分支（ocrExecutor）
-        Worker->>Ctx: FFmpeg scene>0.35 抽帧 + 30s 保底 + dHash 去重 + OCR
+    par 语音分支
+        Worker->>Ctx: 60s 分段 + ASR
+    and 画面分支
+        Worker->>Ctx: 场景抽帧 + 30s 保底 + dHash 去重 + OCR
     end
-    Ctx->>Store: 按 60s 时间窗合并 VideoSegment 并记录 Coverage
+    Ctx->>Store: 按 60s 时间窗合并并记录 Coverage
 
-    Worker->>Ret: 5 分钟分块摘要/关键词/Embedding + Qdrant 索引
-    Ret-->>Agent: Embedding + BM25（文本/OCR）→ RRF 融合 → Rerank 精排
-    loop 最多 2 轮且 Critic 未通过
-        Agent->>Agent: Planner → Executor（草稿落盘）→ Critic（原始片段反查引用）
-        Agent->>Ret: 缺失证据时定向补检
+    Worker->>Ret: 5 分钟分块并写入 Qdrant 索引
+    Ret-->>Agent: Embedding + BM25 → RRF → Rerank
+    loop 最多 2 轮（Critic 未通过时）
+        Agent->>Agent: Planner → Executor → Critic
+        Agent->>Ret: 证据不足时定向补检
     end
-    User->>API: 多轮追问（静态前缀前置 + Prefix Cache）
-    API->>Agent: MCP 工具协同（search_video_evidence / get_video_segment / verify_evidence_quote）
-    Agent->>Store: 持久化最终结果与 Checkpoint
-    Worker-->>Web: SSE 推送阶段变化与结果
+    User->>API: 多轮追问（静态前缀前置）
+    API->>Agent: MCP 工具调用（检索 / 读取片段 / 核验引文）
+    Agent->>Store: 保存结果与 Checkpoint
+    Worker-->>Web: SSE 推送阶段状态与结果
 ```
 
 ---
 
-## 核心设计与我的思考
+## 关键设计与实现说明
 
-相比罗列功能，这一节记录源码里几个关键的工程取舍——**为什么这么做、挡住了哪些并发或失败场景、以及还有哪些边界没有彻底解决**。
+### 1. 受控 Agent 循环与阶段级 Checkpoint
 
-### 1. 受控 `Planner → Executor → Critic` 闭环与细粒度 Checkpoint
+涉及文件：`AgentLoopService.java`、`AgentCheckpointService.java`、`ModeRouter.java`
 
-对应实现：`AgentLoopService.java`、`AgentCheckpointService.java`、`ModeRouter.java`
+长视频任务中，若不限制 Agent 反思轮次与总预算，容易因模型反复重试导致延迟失控和 Token 成本上升。`AgentLoopService` 设置了四项终止约束：`max-rounds=2`、总时长 `120s`、`50000` 估算 Token 以及可选成本上限，在每个阶段完成后检查剩余预算。
 
-- **为什么必须给 Agent 加“硬预算”？**
-  无边界的 Agent 循环在长视频场景下很容易因为模型反复挑刺而烧干 Token 和时间。因此 `AgentLoopService` 同时约束了四个维度的终止预算：`max-rounds=2`、`max-duration-ms=120000`、`max-estimated-tokens=50000`、`max-estimated-cost`（可选），并在每步前后检查剩余 deadline。
-- **为什么把 Checkpoint 细拆到 Planner / Executor 草稿 / Critic 状态？**
-  - **Executor 草稿先落盘再调 Critic**：如果 MQ 在 Critic 阶段超时重试，重启后可直接命中 `criticCheckpointResumes`，从校验继续，避免重新生成整份结构化产物。
-  - **防脏复用（`coverage.version()`）**：如果视频之前是降级上下文（例如 OCR 分支失败），重新补跑出完整上下文后，`coverage.version()` 会变化，旧版 Critic 状态会被主动丢弃，防止把残缺证据的结论当成终态复用。
-  - **终态有效性兜底**：命中终态 Checkpoint 时仍会检查 Plan 结构、模式必填 Section 与证据边界，不合规时自动修复而非直接返回坏结果。
-- **为什么 Critic 校验要回到 `source`（原始片段）？**
-  检索阶段返回的 `relevantContext` 经过了裁剪，可能截断限定从句，导致 Critic 误判引用或漏检幻觉。所以在 `enforceEvidenceBounds` 里会拿回未裁剪的原始 `VideoSegment` 校验引用文本与时间戳，并拦截“Critic 声称 `passed=true` 但其实填了 `missingRequirements` / `unsupportedClaims`”的自相矛盾输出。
-- **取舍**：两轮上限保证成本可控，但也意味着极复杂的长视频问题在第二轮仍未通过时，只能带着 warning 返回结果（标记 `ANALYSIS_COMPLETED_WITH_WARNINGS`）交由用户核对。
+Checkpoint 按阶段拆分持久化（Planner 计划、Executor 草稿、Critic 校验状态）：
 
-### 2. 并行多模态 `VideoContext`、资源预算与并发清理
+- **从草稿恢复校验**：Executor 输出先落盘再进入 Critic。若 RocketMQ 消费在 Critic 阶段超时重投，重启后通过 `criticCheckpointResumes` 直接从校验阶段恢复，避免重复生成整份产物。
+- **避免复用降级状态**：若某次运行因 OCR 失败产出了仅含语音的降级上下文，后续补跑出完整上下文后 `coverage.version()` 会发生变化，旧版 Critic 状态会被主动丢弃，防止残缺结论被当作终态返回。
+- **基于原始片段校验引用**：检索阶段提供给 Executor 的片段经过长度裁剪，可能截断限定条件。`enforceEvidenceBounds` 会回到未裁剪的原始 `VideoSegment` 核验引文与时间戳，同时修正模型返回 `passed=true` 但仍包含 `missingRequirements` / `unsupportedClaims` 的矛盾结果。
 
-对应实现：`VideoContextService.java`、`ThreadPoolConfig.java`、`MediaProcessRunner.java`、`MediaWorkspaceBudget.java`
+两轮校验后仍未通过时，任务状态标记为 `ANALYSIS_COMPLETED_WITH_WARNINGS`，将结果及风险提示一并返回前端。
 
-- **为什么抽帧要“场景变化 + 30s 保底 + dHash 去重 + 动态帧预算”？**
-  - 只按固定间隔抽帧会漏掉快速切换的 PPT/代码板书；只靠场景变化（`gt(scene,0.35)`）又会在讲师长时间停留在同一页静态板书时什么都不抽，所以加了 `30s` 保底采样。
-  - 高剪辑视频不能无限抽帧挤爆磁盘和 OCR 时间，因此通过 `MediaWorkspaceBudget` 按**视频时长 + 临时目录可用空间**动态分配 `frameLimit`，并把最小抽帧间隔均匀摊开到整条视频。
-  - 在 FFmpeg 命令中使用 `-fps_mode vfr` 而不是已弃用的 `-vsync`（后者在 FFmpeg 8+ 中已移除会导致直接报错）。
-  - OCR 前计算 `9×8` 灰度差分哈希（`differenceHash`），与上一张**成功识别出非空文本**的画面汉明距离 `≤ 5` 时跳过，减少重复识别开销。
-- **并发与取消时最容易踩的两个坑：**
-  1. **队列中被取消的 `Future` 不会执行 `callable` 的 `finally`**：直接用 `CountDownLatch.await()` 会死等。因此封装了 `BranchTask`（继承 `FutureTask`），用 `AtomicBoolean claimed` 保证 `run()` 与 `cancel()` 恰好有一次触发 `finished.countDown()`。
-  2. **超时取消时子线程可能还在读临时文件**：如果主线程立刻删除 `workDir` 会引发 IO 冲突。当前策略是取消后先等待最多 10 秒；若分支仍未退出，则启动虚拟线程异步等待 `branchesFinished.await()`，完成后再清理临时目录、已上传的证据帧并归还 `MediaWorkspaceBudget` 租约。
-- **隔离线程池与单实例容量控制：**
-  `ThreadPoolConfig` 为导入、AI 任务、ASR、OCR、模型调用划分了 5 个独立的有界线程池（`allowCoreThreadTimeOut=true` + `AbortPolicy` + `RunContext.wrap(TraceScope.wrap(task))` 传递链路与运行上下文）。原生媒体工具统一收口到 `MediaProcessRunner`，默认最多并发 2 个进程、单进程线程预算为 1，宁可排队（超 30 秒返回 503 繁忙）也不让并发把单机打死。
-- **单路失败容错与增量复用：**
-  语音与画面通过 `Coverage` 分别标记 `COMPLETE / PARTIAL / RETRYABLE / NO_STREAM / REJECTED`。只有单路失败时仍带着另一半信息继续分析；下次重试时若 `asr` 或 `ocr` 分支已完整，直接复用既有结果，只补跑缺失分支。
+### 2. 多模态并行提取、去重与并发回收
 
-### 3. 多模态混合检索：`Embedding + BM25` 双路召回、`RRF` 融合与 `Rerank` 精排
+涉及文件：`VideoContextService.java`、`ThreadPoolConfig.java`、`MediaProcessRunner.java`、`MediaWorkspaceBudget.java`
 
-对应实现：`HybridRetrievalRanker.java`、`EvidenceReranker.java`、`VideoEvidenceRetrievalService.java`、`VideoChunkingService.java`、`QdrantVectorStore.java`
+课程、演讲类视频中大量关键信息出现在代码或 PPT 画面上，因此语音（ASR）与画面（OCR）拆分为两条独立分支并行执行：
 
-- **为什么要多路召回 + RRF + Rerank，而不是只靠单一向量检索？**
-  - **Embedding 语义召回**（优先 Qdrant，不可用时回退内存余弦）：解决同义改写和口语提问，但对代码变量名、函数名、报错码容易失准。
-  - **Okapi BM25 词法召回**（`k1=1.5`、`b=0.75`，中英文混合分词：英文/数字保留标识符，中文 2-gram）：分别针对**综合文本**（摘要/关键词/ASR/OCR）和**视觉 OCR**（PPT/板书）建排名，且**严格过滤零分文档**避免无关切片污染融合结果。
-  - **RRF（倒数排名融合，`k=60`）**：`score(d) = Σ 1 / (60 + rank)`，每路去重后按名次融合，避免向量相似度与 BM25 分数量纲不一致导致需要人工调权。
-  - **Rerank 精排（`EvidenceReranker`）**：对 RRF 融合后的候选（Top 6）做二次精排取 Top 3。支持配置 `ai.rerank.enabled=true` 调用远程兼容 `/v1/rerank`（如 `BAAI/bge-reranker-v2-m3`）；未启用或远程异常时自动降级到本地跨通道精排（结合粗排分、查询词覆盖率与连续短语命中加分）。
-- **两级检索与降级容错：**
-  先按 5 分钟窗口生成 `VideoChunk`，再定位原始 60s `VideoSegment`（展示时标记 `ASR` / `OCR` / `ASR+OCR`）。Qdrant、Embedding、意图规划或远程 Rerank 任一环故障时，均自动降级，不拖垮主分析链路。
-- **性能治理中的一个真实改进：**
-  `VideoChunkingService` 最初对每个 5 分钟窗口重新遍历全部片段，空白时间跨度也会空转。改为排序后单游标扫描后，分区扫描复杂度从 `O(窗口数 × 片段数)` 降为 `O(片段数)`（整体排序 `O(n log n)`）。
+- **抽帧策略**：结合场景变化检测（`gt(scene,0.35)`）与 `30s` 定时保底采样。前者捕获幻灯片切换，后者防止长时间静态板书漏帧。同时依据视频时长与临时目录可用空间通过 `MediaWorkspaceBudget` 动态分配 `frameLimit`，并将最小抽帧间隔均摊至全片。
+- **FFmpeg 兼容**：采用 `-fps_mode vfr` 替代已移除的 `-vsync`，兼容新版 FFmpeg。
+- **关键帧去重**：OCR 前计算 `9×8` 灰度差分哈希（`differenceHash`），与上一张识别出非空文本的画面汉明距离 `≤ 5` 时跳过，减少重复识别开销。
+- **分支取消与文件清理**：
+  1. 队列中被取消的 `Future` 不会执行 `callable` 的 `finally`，直接等待 `CountDownLatch` 会发生永久阻塞。`BranchTask` 继承 `FutureTask` 并使用 `AtomicBoolean`，保证 `run()` 与 `cancel()` 中有且只有一次执行 `countDown()`。
+  2. 超时取消时若分支线程仍在读取临时文件，立即删除目录会引发 IO 冲突。当前策略先等待最多 10 秒；若仍未退出，则交由虚拟线程在后台等待 `branchesFinished.await()`，确认退出后再清理临时目录、MinIO 证据帧并归还容量租约。
+- **线程与进程隔离**：`ThreadPoolConfig` 划分了 5 个有界线程池（启用 `allowCoreThreadTimeOut` 与 `AbortPolicy`），通过 `TaskDecorator` 透传 `RunContext` 与 `TraceScope`。原生 FFmpeg/OCR 进程统一由 `MediaProcessRunner` 调度（默认最大并发 2 进程、单进程 1 线程，等待超过 30 秒返回 503）。
+- **单路容错与增量复用**：语音和画面通过 `Coverage` 独立记录状态。单路失败时保留另一路结果继续分析；重试时已完整的分支直接复用，仅补跑缺失部分。
 
-### 4. 静态上下文前置策略（Prefix Cache 优化）与 MCP 工具协同调度
+### 3. 混合检索：Embedding + BM25 + RRF + Rerank
 
-对应实现：`PrefixCachePromptBuilder.java`、`McpToolRegistry.java`、`VideoMcpToolServer.java`、`AiService.java`、`DeepSeekUtils.java`
+涉及文件：`HybridRetrievalRanker.java`、`EvidenceReranker.java`、`VideoEvidenceRetrievalService.java`、`VideoChunkingService.java`、`QdrantVectorStore.java`
 
-- **静态上下文前置（`PrefixCachePromptBuilder`）：**
-  多轮追问时，把跨轮保持不变的静态内容（`System 规则` + `原始分析目标` + `视频基础分析摘要`）严格前置并规范化换行，保证字节级稳定；把每轮都会变的动态内容（`历史对话` + `本轮工具检索证据` + `当前追问`）放在后缀，防止动态 RAG 召回片段插在前面击穿模型侧 Prefix Cache。每次构建计算前缀 `SHA-256` 指纹并上报 `prefixCacheLocalReuseHits` / `prefixCacheLocalReuseMisses`（注：此指标统计客户端前缀字节级复用情况，实际缓存计费命中以模型服务商返回的 cached tokens 为准）。
-- **MCP 工具协同调度（`McpToolRegistry` + `VideoMcpToolServer`）：**
-  将现有视频分析能力以标准 MCP `tools/list` / `tools/call` 协议封装为三个受控工具并自动导出为 LangChain4j `ToolSpecification`：
-  1. `search_video_evidence`：调用多模态混合检索（Embedding + BM25 + RRF + Rerank）；
-  2. `get_video_segment`：按毫秒区间读取原始 ASR、OCR 与证据帧路径；
-  3. `verify_evidence_quote`：调用 `EvidenceVerificationService` 核验引文与时间戳是否真实存在于原始视频上下文。
-  注册表负责工具白名单与 JSON Schema 必填参数校验，防止模型幻觉调用未授权工具；`DeepSeekUtils.chatWithTools` 通过工具名路由至 `McpToolRegistry`，受总轮次和调用次数上限约束。
+早期方案仅采用向量分与关键词命中率的线性加权，在专有名词、函数名和画面文本匹配上表现不稳定，且两路分数量纲难以手动调权。现调整为多路召回加融合精排链路：
 
-### 5. 分片上传读写锁、双层限流与 RocketMQ 幂等消费
+1. **Embedding 语义召回**：优先查询 Qdrant，服务不可用时回退至内存余弦相似度。
+2. **Okapi BM25 词法召回**（`k1=1.5`、`b=0.75`）：采用轻量中英文混合分词（英文/数字保留标识符，中文按 2-gram 切分），分别对综合文本（摘要、关键词、ASR、OCR）和纯 OCR 文本排序。得分为 `0` 的文档会被提前过滤，避免无关片段进入融合阶段。
+3. **RRF 排名融合**（`k=60`）：按 `1 / (60 + rank)` 融合多路去重后的候选排名，消除跨通道打分尺度差异。
+4. **Rerank 精排**（`EvidenceReranker`）：对 RRF 候选 Top 6 二次排序并取 Top 3。开启 `ai.rerank.enabled=true` 时调用兼容 `/v1/rerank` 的远程服务（默认 `BAAI/bge-reranker-v2-m3`）；未启用或调用失败时降级为本地打分（综合粗排分、查询词覆盖率与连续短语命中加分）。
 
-对应实现：`ChunkUploadService.java`、`AnalysisDispatchService.java`、`VideoAnalysisConsumer.java`
+此外，`VideoChunkingService` 在构建 5 分钟窗口时由“每窗遍历全部片段”改为“排序后单游标扫描”，分区扫描复杂度从 `O(窗口数 × 片段数)` 降至 `O(片段数)`。
 
-- **分片上传为什么用 Redisson 读写锁？**
-  前端按 5MB 分片（上限 410 片 / 2GB）。并发上传多个分片之间互不冲突，因此 `uploadChunk` 拿**读锁**并发执行；`complete` 合并文件时拿**写锁**与上传互斥，并校验每个分片的 `SHA-256` 以及最终合并文件的总大小与指纹。此外在锁前后二次检查 `completedUpload`，防止合并完成后因响应丢失而重传的“晚到分片”重新创建临时对象。
-- **Redis Lua 双计数器原子限流（Hash Tag）：**
-  提交分析与追问共用同一套配额（单用户 `5 次/分`、全局 `30 次/分`）。Key 使用 `limit:{ai}:user:{userId}` 和 `limit:{ai}:global`，通过共同的 Hash Tag `{ai}` 保证集群模式下落在同一分片；Lua 脚本**先同时检查两个计数器，再一起递增**，避免用户已超限却误扣全局配额（或反之）。限流器本身异常时返回 503（Fail-Closed），守住外部模型费用护栏。
-- **RocketMQ 消费幂等与重试上限对齐：**
-  - 任务键统一包含 `媒体 ID + 目标摘要 + 分析模式`，避免同一视频的不同分析模式互相串键。
-  - 若不同用户/记录上传了相同内容哈希的视频，通过 `contentLock` 协调共享锁复用已完成结果，避免重复转写和推理。
-  - `@RocketMQMessageListener(maxReconsumeTimes = 2)` 与应用侧 `MAX_DELIVERY_ATTEMPTS = 3` 显式对齐（2 次重投 = 最多 3 次投递），防止异常发生在 Redis 计数前导致退回 RocketMQ 默认 16 次重投空转。
+### 4. Prefix Cache 静态上下文前置与 MCP 工具调度
+
+涉及文件：`PrefixCachePromptBuilder.java`、`McpToolRegistry.java`、`VideoMcpToolServer.java`、`AiService.java`、`DeepSeekUtils.java`
+
+- **静态上下文前置**：多轮追问场景下，将跨轮不变的 System 规则、原始分析目标及视频基础摘要统一规范化换行并置于前缀；将历史对话、当轮检索证据和当前追问置于后缀，避免动态证据插入前缀导致服务端 Prefix Cache 失效。构建过程计算前缀 `SHA-256` 指纹并记录 `prefixCacheLocalReuseHits` / `prefixCacheLocalReuseMisses`，用于追踪客户端前缀稳定性（服务端实际缓存命中计费以 API 返回的 cached tokens 为准）。
+- **MCP 工具适配**：将原本硬编码在 `AiService` 中的单工具检索回调抽离为 `McpToolRegistry` 与 `VideoMcpToolServer`，按 MCP 的 `tools/list` / `tools/call` 协议注册并导出为 LangChain4j `ToolSpecification`：
+  - `search_video_evidence`：调用多模态混合检索；
+  - `get_video_segment`：按毫秒区间读取原始 ASR、OCR 与证据帧路径；
+  - `verify_evidence_quote`：调用 `EvidenceVerificationService` 核验引文与时间戳。
+
+  注册表统一校验工具白名单与 JSON Schema 必填字段；`DeepSeekUtils.chatWithTools` 按工具名路由执行并限制最大轮次与总调用次数。
+
+### 5. 分片上传读写锁、双层原子限流与 MQ 幂等
+
+涉及文件：`ChunkUploadService.java`、`AnalysisDispatchService.java`、`VideoAnalysisConsumer.java`
+
+- **分片上传锁策略**：单分片 `5MB`，上限 `410` 片（`2GB`）。并发上传分片之间互不冲突，持有 Redisson 读锁；合并文件（`complete`）持有写锁互斥，逐片校验 `SHA-256`，合并后再次校验总长度与指纹。锁内外二次检查 `completedUpload`，避免因响应丢失引发的晚到分片重建临时对象。
+- **双计数器原子限流**：单用户 `5 次/分`、全局 `30 次/分`。Key 采用 `limit:{ai}:user:{id}` 与 `limit:{ai}:global`，通过共同的 Hash Tag `{ai}` 保证集群模式下位于同一分片。Lua 脚本先校验两个计数均未超限再同时递增，避免用户超限时误扣全局配额。限流器不可用时返回 503，防止外部 API 被异常放量调用。
+- **消费幂等与重试对齐**：任务键由媒体 ID、目标摘要与分析模式组成，避免同视频不同模式冲突；同内容哈希的任务通过 `contentLock` 共享复用已有结果。`@RocketMQMessageListener(maxReconsumeTimes = 2)` 与应用层 `MAX_DELIVERY_ATTEMPTS = 3` 保持对齐（2 次重投即最多 3 次投递），避免异常发生在 Redis 计数前时退化为 MQ 默认的 16 次重投。
 
 ---
 
-## 已有实测与验证记录
+## 已有验证记录
 
-以下结果直接来自仓库 [`docs/performance-review-2026-11-22.md`](docs/performance-review-2026-11-22.md) 中的真实记录：
+以下数据出自 `docs/performance-review-2026-11-22.md`：
 
-| 验证项 | 结果与说明 |
+| 验证项 | 结果 |
 | :--- | :--- |
-| 分块局部微基准（合成 60 小时时间轴） | 3,600 个乱序 1 分钟片段、720 个窗口，预热 4 轮、交替执行 9 轮取中位：`24.419ms → 11.916ms`（减少约 `51.2%`，不含模型/网络/DB 耗时） |
-| 并发分块共享锁回归 | 双线程并发请求同媒体分块，验证摘要构建、持久化与索引各只执行 1 次 |
-| 前端列表渲染隔离（`MediaCard.vue`） | 挂载 1,000 张卡片，10 次无关父组件更新后总渲染次数保持 1,000 |
-| 自动化测试与架构检查 | 本地 129 项通过：后端 48（含 4 条 ArchUnit 架构规则）、网页 27、扩展 54 |
-| 单机资源预算 | 默认单实例 `ANALYSIS_WORKER_CONCURRENCY=2`、`MEDIA_MAX_PROCESSES=2`、`MEDIA_PROCESS_THREADS=1` |
+| 分块局部微基准（合成 60 小时） | 3,600 个乱序 1 分钟片段、720 个窗口，预热 4 轮、交替执行 9 轮取中位：`24.419ms → 11.916ms`（不含模型/网络/DB） |
+| 同媒体分块并发 | 双线程并发请求下，摘要构建、持久化与索引均仅执行 1 次 |
+| 前端列表渲染隔离（`MediaCard.vue`） | 挂载 1,000 张卡片，父组件无关更新 10 次后渲染次数保持 1,000 |
+| 自动化测试 | 本地 129 项通过：后端 48（含 4 条 ArchUnit 规则）、前端 27、扩展 54 |
+| 单实例资源预算 | `ANALYSIS_WORKER_CONCURRENCY=2`、`MEDIA_MAX_PROCESSES=2`、`MEDIA_PROCESS_THREADS=1` |
 
-
-
+---
 
 ## 目录结构
 
 ```text
 DOVideo-AI
-├── client/          # Vue 3 工作台（支持 ?demo 免后端预览）
-├── server/          # Spring Boot 3.5.9 API 与 Video Agent
-├── extension/       # Chrome 侧栏扩展与回归测试
-├── docs/            # 设计文档、性能与可靠性审查记录、截图
-├── scripts/         # 本地启动脚本（dev-up.sh）
+├── client/          # Vue 3 工作台（访问 ?demo 可免后端预览）
+├── server/          # Spring Boot API 与 Video Agent
+├── extension/       # Chrome 侧栏扩展
+├── docs/            # 设计文档与审查记录
+├── scripts/         # 本地启动脚本
 ├── rocketmq/        # Broker 配置
 ├── docker-compose.yml
-└── .env.example     # 本地环境变量模板（切勿提交真实密钥）
+└── .env.example
 ```
 
----
+## 本地启动
 
-## 快速开始
-
-### 环境要求
-- JDK 21、Node.js 22.12+、Docker Compose v2
-- `ffmpeg` / `ffprobe`、`tesseract`（需包含 `chi_sim` 与 `eng` 语言包）
-
-### 启动步骤
+依赖：JDK 21、Node.js 22.12+、Docker Compose v2、`ffmpeg`/`ffprobe`、`tesseract`（包含 `chi_sim` 与 `eng`）。
 
 ```bash
-# 1. 复制配置模板并替换密码与 API Key
-cp .env.example .env
+cp .env.example .env                 # 配置本地密码与 API Key
+./scripts/dev-up.sh                  # 启动 MySQL / Redis / MinIO / Qdrant / RocketMQ
 
-# 2. 启动 MySQL / Redis / MinIO / Qdrant / RocketMQ（可选 QDRANT_ENABLED=false）
-./scripts/dev-up.sh
-
-# 3. 启动后端（默认 http://localhost:9090，健康检查 /health）
 set -a && source .env && set +a
-cd server && ./mvnw spring-boot:run
+cd server && ./mvnw spring-boot:run  # 默认 http://localhost:9090，健康检查 /health
 
-# 4. 启动前端（默认 http://localhost:5173，免后端预览加 ?demo）
-cd ../client && npm ci && npm run dev
+cd ../client && npm ci && npm run dev # 默认 http://localhost:5173
 ```
 
-Windows PowerShell 下请按 `.env` 中的变量手动注入环境变量后分别在 `server/` 和 `client/` 启动。
+Windows 下将 `.env` 变量注入当前环境变量后，分别在 `server/` 与 `client/` 启动即可。
 
 ---
 
-## 已知局限与下一步演进
+## 已知局限与后续方向
 
-以下问题在当前实现中仍然存在，也是后续计划优先推进的方向：
+- `EvidenceReranker` 的候选数与 RRF 平滑常数 `k` 目前为固定经验值，后续可按课程、访谈等视频类型分别调优。
+- 前缀缓存目前仅覆盖多轮追问路径，Planner 与 Executor 阶段也可进一步将稳定上下文前置。
+- MySQL、Redis、MinIO 与 RocketMQ 之间依赖本地事务、分布式锁、幂等键与重试实现最终一致，尚不保证跨存储全局恰好一次；删除任务与在途消费之间的边界竞态仍需持续收敛。
+- `McpToolRegistry` / `VideoMcpToolServer` 当前为进程内协议适配，后续可扩展 stdio 或 HTTP SSE 传输层供外部 MCP 客户端接入。
 
-1. **检索评测集与量化基准**：已实现 BM25 + Embedding + RRF + Rerank（含远程 `/v1/rerank` 接入与本地精排降级），后续需整理带标准时间戳的问答评测集，定量对比各路召回与远程 Rerank 的 Recall@K / MRR。
-2. **Prefix Cache 真实账单实测**：已落地静态前缀前置与客户端 `SHA-256` 前缀复用追踪，下一步需结合支持 Prompt/Prefix Caching 的线上模型接口补齐真实 cached tokens、TTFT 与 Token 成本对照报告。
-3. **跨存储恰好一次语义**：目前 MySQL、Redis、MinIO 与 RocketMQ 之间依赖事务 + 锁 + 幂等键 + 失败重试达到最终可用，并未宣称跨存储全局恰好一次；删除任务与在途消费之间的极端竞态仍需进一步演练收敛。
-4. **端到端压测与真实 OCR 质量评估**：已有记录以单元/回归和合成微基准为主，后续需要在完整 Docker 依赖环境下补齐真实长视频的排队时长、消费吞吐、端到端时延及中文 OCR 效果对比。
-5. **独立 MCP Server 传输层**：当前 `McpToolRegistry` / `VideoMcpToolServer` 提供进程内 MCP `tools/list`、`tools/call` 协议适配，后续可扩展 stdio / HTTP SSE 传输层供外部 MCP 客户端直接接入。
 
