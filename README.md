@@ -39,6 +39,48 @@
   </tr>
 </table>
 
+
+
+## 系统流程
+
+```mermaid
+flowchart TD
+    subgraph Upload["1. 传输与异步解耦"]
+        A["用户上传长视频"] --> B["分片上传 / 断点续传 (MinIO)"]
+        B --> C["合并文件并创建任务"]
+        C --> D["投递 RocketMQ (立即返回任务 ID)"]
+    end
+
+    subgraph Parse["2. 多模态异步解析流水线"]
+        D --> E["消费者拉取任务"]
+        E --> F["FFmpeg 提取音轨与去重关键帧"]
+        F --> G1["自定义线程池: ASR 语音识别"]
+        F --> G2["自定义线程池: OCR 画面提取"]
+        G1 --> H["按时间轴对齐并保留时间戳"]
+        G2 --> H
+        H --> I["构建 Embedding + BM25 索引"]
+        I --> CP[("阶段级 Checkpoint (状态持久化 / 局部重试)")]
+        CP -.->|"SSE 实时推送进度"| U1["前端解析进度条"]
+    end
+
+    subgraph Agent["3. 多角色摘要与混合 RAG 流式问答"]
+        I --> J["Planner 任务拆解"]
+        J --> K["Executor 调度 MCP 工具"]
+        K --> L["Critic 结果审校"]
+        L --> M["结构化视频摘要"]
+
+        Q["用户多轮追问"] --> R["Embedding + BM25 混合检索"]
+        R --> S["RRF 融合 + Rerank 精排"]
+        S --> T["静态上下文前置 (提升 Prefix Cache 命中)"]
+        T --> V["LLM 流式生成 + 时间戳溯源"]
+        V -.->|"SSE 逐字输出"| U2["前端对话界面"]
+        V -.->|"异步上报 Token 消耗"| QT["Quick Token 计费系统"]
+    end
+```
+
+
+---
+
 ## 此仓库不罗列功能，只记录我在开发过程中遇到的**设计取舍**和问题。
 
 ### Planner-Executor-Critic 多角色工作流与阶段级 Checkpoint
